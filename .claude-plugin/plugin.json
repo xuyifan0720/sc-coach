@@ -1,0 +1,34 @@
+{
+  "name": "sc-coach",
+  "displayName": "SC2 Coach",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "StarCraft II replay analysis, build comparisons, and replay screenshots where supported.",
+  "author": {
+    "name": "xuyifan0720"
+  },
+  "keywords": [
+    "starcraft",
+    "sc2",
+    "replays",
+    "coaching"
+  ],
+  "mcpServers": {
+    "sc-analyzer": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--locked",
+        "--no-dev",
+        "--no-editable",
+        "--quiet",
+        "sc-analyzer-mcp"
+      ],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
+      }
+    }
+  }
+}

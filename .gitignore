@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Tools
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Claude Code: personal settings stay local
+.claude/settings.local.json
+
+# Replays contain player names and Battle.net handles; keep them out of the repo.
+*.SC2Replay
+*.sc2replay
+*.sqlite*
+output/
+.env
+.env.*
+
+# Game images (unit, structure and upgrade icons) are Blizzard's; fetched locally, not shipped.
+/assets/
+
+# OS
+.DS_Store

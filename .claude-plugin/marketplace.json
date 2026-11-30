@@ -1,0 +1,14 @@
+{
+  "name": "sc-analyzer",
+  "description": "A StarCraft II replay coach for Claude Code",
+  "owner": {
+    "name": "xuyifan0720"
+  },
+  "plugins": [
+    {
+      "name": "sc-coach",
+      "source": "./",
+      "description": "StarCraft II coach: replay analysis tools and replay viewing in StarCraft II"
+    }
+  ]
+}
