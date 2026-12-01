@@ -1,4 +1,4 @@
-# Using sc_analyzer from Codex and Claude Code
+# Using SC2 Coach from Codex and Claude Code
 
 ## First-time setup
 
@@ -12,7 +12,7 @@ Ask either client **“Set up SC2 Coach.”** It calls `configure_sc2` to check 
 
 This guide assumes you already have Codex installed. SC2 Coach adds its MCP server and coaching skill to that installation. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on the computer that holds the replays. Check that `uv --version` works and restart Codex so it sees the updated `PATH`.
 
-If you have the release ZIP, extract it and add the extracted `codex-marketplace` directory.
+Extract the release ZIP and add the extracted `codex-marketplace` directory. [Download the current release](https://github.com/xuyifan0720/sc-coach/releases/latest/download/sc-coach-codex-marketplace.zip)
 
 ```text
 codex plugin marketplace add "<path to codex-marketplace>"
@@ -31,16 +31,16 @@ Open a new Codex chat with **SC2 Coach** enabled. On first launch, uv finds or d
 
 ## Use from Claude Code (plugin)
 
-If you already use Claude Code, install [uv](https://docs.astral.sh/uv/getting-started/installation/) and restart the client. You can add the repository checkout with these commands.
+Install uv and restart Claude Code so it sees the updated `PATH`. Run the following commands in your shell.
 
-```text
-/plugin marketplace add <path to sc-coach checkout>
-/plugin install sc-coach@sc-analyzer
+```sh
+claude plugin marketplace add xuyifan0720/sc-coach
+claude plugin install sc-coach@sc-analyzer
 ```
 
-When the repository is published on GitHub, `/plugin marketplace add <owner>/sc-coach` can also install it. Claude Code uses a separate data directory for its environment and shares replay settings with Codex. Its screenshot hook allows PNGs under the plugin's screenshot cache.
+For a fixed release, use `xuyifan0720/sc-coach#v0.1.0` as the marketplace source. For a local source checkout, pass its path to `claude plugin marketplace add`. Run `claude plugin validate .` in that checkout to check the manifest.
 
-Then ask Claude Code about your games from any folder ("review my last game"), or use the `review` / `recent` prompts from the `/` menu. Try changes without installing: `claude --plugin-dir .`; check the manifest: `claude plugin validate .`.
+Claude Code uses a separate data directory for its environment and shares replay settings with Codex. Its screenshot hook allows PNGs under the plugin's screenshot cache. Open a new chat with SC2 Coach enabled and ask **“Set up SC2 Coach”** or **“Review my last game.”**
 
 Without the plugin, register just the tools:
 
@@ -63,11 +63,11 @@ codex plugin marketplace add "<path to the new codex-marketplace>"
 codex plugin add sc-coach@sc-analyzer
 ```
 
-For Claude Code, point the marketplace at the new checkout:
+For Claude Code, replace the old marketplace source with the published GitHub repo.
 
 ```text
 claude plugin marketplace remove sc-analyzer
-claude plugin marketplace add "<path to sc-coach checkout>"
+claude plugin marketplace add xuyifan0720/sc-coach
 claude plugin install sc-coach@sc-analyzer
 ```
 
@@ -77,4 +77,4 @@ Running `configure_sc2` in a new chat should show your saved replay folders.
 
 From the repository root, run `uv run --no-project --python ">=3.12" python scripts/package_codex_plugin.py --archive`. The Codex release file is `dist/sc-coach-codex-marketplace.zip`. The Claude marketplace comes from the source repository. Release both from the same revision, and update the version in both manifests and `pyproject.toml` together.
 
-The archive includes the analyzer and lockfile. Replay files, Battle.net content, private settings, and local caches stay on the user's computer.
+Check the release notes for the source commit SHA and use the accompanying SHA-256 file to verify the downloaded ZIP. The archive includes the analyzer and lockfile. Replay files, Battle.net content, private settings, and local caches stay on the user's computer.

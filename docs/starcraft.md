@@ -1,6 +1,6 @@
 # Working with StarCraft II itself
 
-These tools run the game rather than reading the replay file: `view_replay` takes screenshots of moments, and `capture_replay` (Windows) records exact unit states.
+The game-backed tools use your local StarCraft II installation. `view_replay` takes screenshots on macOS and Windows. `capture_replay` records unit states on Windows. The file-based analysis tools work with replay files alone.
 
 ## Looking at replays in StarCraft II (macOS)
 
@@ -17,7 +17,7 @@ SC2 takes over the screen, keyboard and mouse while it works. The first look at 
 
 On Windows with StarCraft II installed, `capture_replay` records every unit's exact state through a whole replay. StarCraft II re-simulates the game through its API, and the position, HP, shields, energy and build progress of each unit of both players are saved every 5 s of game time, with fog of war off and cloaked and burrowed units included. Replay files themselves record positions only now and then (see the [design notes](design.md)).
 
-The tool writes a JSON-lines file under `AppData\Local\sc_analyzer\Cache\captures\` and returns its path with a summary. It doesn't return the data itself. Each replay is captured once. An 8-minute game takes about 3 to 4 minutes, while StarCraft II runs in its own window.
+The tool writes a JSON-lines file under `AppData\Local\sc_analyzer\Cache\captures\` and returns its path with a summary. It doesn't return the data itself. Each replay is captured once. An 8-minute replay took several minutes in testing. StarCraft II runs in its own window.
 
 - **Engine.** The engine (`src/sc_analyzer/capture/engine.py`) uses PySC2, which needs Python 3.12. uv runs it in its own environment, from the pinned `requirements.txt` next to it. The first capture downloads that environment.
 - **Game build.** The replay's game build must be installed: Battle.net keeps one `Versions\BaseNNNNN` folder per patch it has downloaded.
