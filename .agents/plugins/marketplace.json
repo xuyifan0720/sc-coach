@@ -1,0 +1,12 @@
+{
+  "name": "sc-analyzer",
+  "interface": { "displayName": "StarCraft II Replay Tools" },
+  "plugins": [
+    {
+      "name": "sc-coach",
+      "source": { "source": "local", "path": "./sc-coach" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}
