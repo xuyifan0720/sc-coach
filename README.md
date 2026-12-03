@@ -8,12 +8,14 @@ Install uv on the computer that has your replays, and make sure your existing Co
 
 ### Codex
 
-Extract the ZIP and register the extracted `codex-marketplace` folder. [Download the Codex plugin ZIP](https://github.com/xuyifan0720/sc-coach/releases/latest/download/sc-coach-codex-marketplace.zip)
+With Git available on `PATH`, add the SC2 Coach marketplace and install the plugin.
 
 ```sh
-codex plugin marketplace add "<path to extracted codex-marketplace>"
+codex plugin marketplace add xuyifan0720/sc-coach --ref codex-marketplace
 codex plugin add sc-coach@sc-analyzer
 ```
+
+The [client guide](https://github.com/xuyifan0720/sc-coach/blob/main/docs/clients.md#install-in-codex) also covers installation from a release ZIP or a local checkout.
 
 ### Claude Code
 
