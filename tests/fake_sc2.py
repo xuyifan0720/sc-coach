@@ -22,10 +22,12 @@ class FakeSc2:
         login: bool = False,
         click_error_s: int = -3,
         showing: Path | None = None,  # a replay already loaded
+        handler: str | None = None,  # another app .SC2Replay files open with
     ):
         self.length = length
         self.is_running = running
         self.login = login
+        self.handler = handler
         self.click_error_s = click_error_s  # where a timeline click lands, relative to the aim
         self.loaded: Path | None = None
         self.t = 0.0  # fake wall clock
@@ -79,9 +81,11 @@ class FakeSc2:
         if self.drop_opens:
             self.drop_opens -= 1
             return
-        self.is_running = True
         if not self.login:
             self.loaded, self.game, self.played_to, self.seek_target, self.playing = path, 0, 0, None, True
+
+    def other_replay_handler(self, path: Path) -> str | None:
+        return self.handler
 
     def open_replay_file(self) -> Path | None:
         return self.loaded

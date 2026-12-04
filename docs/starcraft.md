@@ -6,7 +6,7 @@ The game-backed tools use your local StarCraft II installation. `view_replay` ta
 
 `view_replay` opens a replay in StarCraft II, jumps to the requested moments and saves screenshots under `~/Library/Caches/sc_analyzer/shots/`. It needs:
 
-- StarCraft II installed and **running, logged in** (opening a replay into a running SC2 needs no login; starting SC2 from a replay file may show the login screen).
+- StarCraft II installed and **already running, logged in**, started from Battle.net. The viewer doesn't start it: SC2 started from a replay file stops at the login screen.
 - **Screen Recording** and **Accessibility** permission for the app running the MCP server. Check **System Settings → Privacy & Security** on the Mac.
 
 The tool returns local screenshot paths. The Claude Code plugin has a hook for opening them. For a standalone Claude Code MCP registration, the equivalent read permission in `~/.claude/settings.json` is `"permissions": {"allow": ["Read(~/Library/Caches/sc_analyzer/**)"]}`.

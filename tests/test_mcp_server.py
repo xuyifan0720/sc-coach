@@ -94,8 +94,8 @@ async def test_configures_custom_locations_in_the_current_session(tmp_path):
     custom.mkdir()
     (custom / "custom.SC2Replay").write_bytes(b"invalid replay for folder selection test")
     install = tmp_path / "Games/StarCraft II"
-    executable = install / ("SC2.app/Contents/MacOS/SC2" if sys.platform == "darwin"
-                            else "Versions/Base98310/SC2_x64.exe")
+    executable = install / "Versions/Base98310" / ("SC2.app/Contents/MacOS/SC2" if sys.platform == "darwin"
+                                                   else "SC2_x64.exe")
     executable.parent.mkdir(parents=True)
     executable.touch()
     params = StdioServerParameters(

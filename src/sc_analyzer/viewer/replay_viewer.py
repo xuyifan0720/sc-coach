@@ -20,11 +20,10 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from sc_analyzer.viewer.layout import Layout, MapBounds, Rect
-from sc_analyzer.viewer.maps import map_bounds
 from sc_analyzer.viewer.panel import PanelState, is_login_screen, parse_panel
 
 SEEK_SPEED = 8.0  # game seconds per second while SC2 fast-forwards (measured)
-OPEN_TIMEOUT_S = 90  # SC2 start + login + replay load
+OPEN_TIMEOUT_S = 90  # replay load, including a re-sent open
 # A jump restores the nearest checkpoint SC2 saved while playing through ("Loading"),
 # then fast-forwards from there to the target: up to ~20 s.
 SEEK_TIMEOUT_S = 45
@@ -64,6 +63,14 @@ class NeedsLoginError(ViewerError):
         )
 
 
+class NotRunningError(ViewerError):
+    def __init__(self) -> None:
+        super().__init__(
+            "StarCraft II isn't running. Ask the user to start it from Battle.net and log in, "
+            "then call again."
+        )
+
+
 class Sc2Screen(Protocol):
     """What the viewer needs from SC2 and the OS (MacSc2Screen; a fake in tests)."""
 
@@ -71,6 +78,7 @@ class Sc2Screen(Protocol):
     def window(self) -> Rect | None: ...  # screen points
     def focus(self) -> None: ...
     def open_replay(self, path: Path) -> None: ...  # ignored by SC2 while another replay is showing
+    def other_replay_handler(self, path: Path) -> str | None: ...  # None if `open_replay` reaches SC2
     def open_replay_file(self) -> Path | None: ...  # the replay SC2 has loaded, if any
     def capture(self, path: Path) -> None: ...
     def read_text(self, image: Path, region: Rect | None = None) -> list[str]: ...  # region: window points
@@ -128,9 +136,10 @@ class ReplayViewer:
         self,
         screen: Sc2Screen,
         shots_dir: Path,
+        *,
+        bounds_for: Callable[[str], MapBounds | None],  # e.g. viewer.maps.map_bounds
         max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
         minimap_zoom: Callable[[Path, Rect, Path], None] | None = None,  # (screenshot, region as 0..1 fractions, out)
-        bounds_for: Callable[[str], MapBounds | None] = map_bounds,
     ) -> None:
         self._screen = screen
         self._shots_dir = shots_dir
@@ -181,22 +190,39 @@ class ReplayViewer:
 
     def _ready(self, replay: ReplayToView) -> ViewResult | None:
         """None when SC2 shows this replay and has played through it; else progress."""
-        if self._screen.running():
-            self._screen.focus()
-            self._look()  # stops at the login screen
-            showing = self._screen.open_replay_file()
-            if showing is not None and _same_file(showing, replay.path):
-                # Already open (opening it again would do nothing): make sure it's played through.
-                state = self._wait_until_loaded(replay)
-                if state.busy and self._playing_through(state, replay):
-                    return self._progress(state, replay)
-                return None if self._scanned == replay.replay_id else self._play_through(replay)
-            if showing is not None:
-                self._quit_replay()
+        if not self._screen.running():
+            # Starting SC2 here would stop at its login screen; the user starts it from Battle.net.
+            raise NotRunningError()
+        self._screen.focus()
+        self._look()  # stops at the login screen
+        showing = self._screen.open_replay_file()
+        if showing is not None and _same_file(showing, replay.path):
+            # Already open (opening it again would do nothing): make sure it's played through.
+            state = self._wait_until_loaded(replay)
+            if state.busy and self._playing_through(state, replay):
+                return self._progress(state, replay)
+            return None if self._scanned == replay.replay_id else self._play_through(replay)
+        self._check_handler(replay)  # before quitting the one showing
+        if showing is not None:
+            self._quit_replay()
         self._scanned = None
-        self._screen.open_replay(replay.path)
+        self._send(replay)
         self._wait_until_loaded(replay, reopen=True)
         return self._play_through(replay)
+
+    def _send(self, replay: ReplayToView) -> None:
+        self._check_handler(replay)
+        if not self._screen.running():  # sent now, it would start SC2 at its login screen; checked last
+            raise NotRunningError()
+        self._screen.open_replay(replay.path)
+
+    def _check_handler(self, replay: ReplayToView) -> None:
+        other = self._screen.other_replay_handler(replay.path)
+        if other is not None:
+            raise ViewerError(
+                f".SC2Replay files open with {other} instead of StarCraft II's SC2Switcher. Ask the user "
+                "to set it in Finder (Get Info > Open with > Change All), then call again."
+            )
 
     def _quit_replay(self) -> None:
         """Menu > Quit Replay. SC2 goes back to its menus and stays running."""
@@ -265,8 +291,10 @@ class ReplayViewer:
         start = self._screen.now()
         deadline = start + OPEN_TIMEOUT_S
         while self._screen.now() < deadline:
+            if not self._screen.running():
+                raise NotRunningError()
             if reopen and self._screen.now() - start >= REOPEN_AFTER_S and self._screen.open_replay_file() is None:
-                self._screen.open_replay(replay.path)
+                self._send(replay)
                 reopen = False
             if self._screen.window() is not None:
                 state = self._look()

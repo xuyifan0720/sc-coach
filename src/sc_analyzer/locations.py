@@ -52,7 +52,10 @@ class Locations:
 
     def game_dir(self) -> Path | None:
         if self.sc2_install is not None:
-            return self.sc2_install if _has_game(self.sc2_install) else None
+            install = self.sc2_install
+            if sys.platform == "darwin" and install.parent.name == "Versions":
+                install = install.parent.parent  # a saved build folder; a patch replaces it
+            return install if _has_game(install) else None
         return next(iter(discover_game_dirs()), None)
 
     def cache_dirs(self) -> tuple[Path, ...]:
@@ -75,9 +78,15 @@ def _absolute(value: object) -> Path:
     return path.resolve()
 
 
+def mac_executables(directory: Path) -> list[Path]:
+    """SC2 engines in an install root (one per patch in Versions/Base<build>) or in one version folder."""
+    return [exe for exe in (directory / MAC_EXECUTABLE, *directory.glob(f"Versions/Base*/{MAC_EXECUTABLE}"))
+            if exe.is_file()]
+
+
 def _has_game(directory: Path) -> bool:
     if sys.platform == "darwin":
-        return (directory / MAC_EXECUTABLE).is_file()
+        return bool(mac_executables(directory))
     if sys.platform == "win32":
         return bool(installed_builds(directory))
     return False

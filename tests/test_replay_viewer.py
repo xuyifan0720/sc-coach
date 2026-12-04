@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from sc_analyzer.viewer import MapBounds, Moment, NeedsLoginError, ReplayToView, ReplayViewer
+from sc_analyzer.viewer import (
+    MapBounds, Moment, NeedsLoginError, NotRunningError, ReplayToView, ReplayViewer, ViewerError,
+)
 from sc_analyzer.viewer.layout import Layout
 from sc_analyzer.viewer.replay_viewer import SEEK_SPEED
 from tests.fake_sc2 import WINDOW, FakeSc2
@@ -28,7 +30,7 @@ def played_through(sc2: FakeSc2, v: ReplayViewer, replay: ReplayToView) -> None:
 
 
 def test_first_call_opens_the_replay_and_fast_forwards(tmp_path):
-    sc2 = FakeSc2(length=600, running=False)
+    sc2 = FakeSc2(length=600)
     result = viewer(sc2, tmp_path).view(target(), [Moment(300, (116, 58))])
     assert sc2.opened == [Path("/replays/game.SC2Replay")]
     assert result.status == "fast-forwarding"
@@ -146,7 +148,7 @@ def test_a_dropped_open_is_sent_again(tmp_path):
 
 
 def test_an_ignored_play_through_click_is_repeated(tmp_path):
-    sc2 = FakeSc2(length=600, running=False)
+    sc2 = FakeSc2(length=600)
     sc2.ignore_clicks = 2
     result = viewer(sc2, tmp_path).view(target(), [Moment(60)])
     assert result.status == "fast-forwarding" and sc2.timeline_clicks == 1
@@ -195,9 +197,73 @@ def test_status_when_sc2_isnt_running(tmp_path):
 
 
 def test_login_screen(tmp_path):
-    sc2 = FakeSc2(length=600, running=False, login=True)
+    sc2 = FakeSc2(length=600, login=True)
     with pytest.raises(NeedsLoginError):
         viewer(sc2, tmp_path).view(target(), [Moment(60)])
+
+
+def test_doesnt_start_sc2(tmp_path):
+    sc2 = FakeSc2(length=600, running=False)
+    with pytest.raises(NotRunningError):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert sc2.opened == []
+
+
+def test_sc2_quitting_while_the_replay_opens_isnt_restarted(tmp_path):
+    sc2 = FakeSc2(length=600)
+    def quit_instead(path: Path) -> None:
+        sc2.opened.append(path)
+        sc2.is_running = False
+    sc2.open_replay = quit_instead
+    with pytest.raises(NotRunningError):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert len(sc2.opened) == 1  # not sent again: that would start SC2
+
+
+def test_sc2_quitting_before_the_replay_is_sent_isnt_restarted(tmp_path):
+    sc2 = FakeSc2(length=600)
+    lookup = sc2.open_replay_file
+    def quits_during_lookup() -> Path | None:
+        sc2.is_running = False
+        return lookup()
+    sc2.open_replay_file = quits_during_lookup
+    with pytest.raises(NotRunningError):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert sc2.opened == []
+
+
+def test_replays_opening_elsewhere_dont_close_the_one_showing(tmp_path):
+    sc2 = FakeSc2(length=600, showing=OTHER, handler="QuickTime Player.app")
+    with pytest.raises(ViewerError, match="QuickTime Player.app"):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert sc2.loaded == OTHER and sc2.opened == [] and sc2.keys == []
+
+
+def test_handler_is_checked_again_before_a_resend(tmp_path):
+    sc2 = FakeSc2(length=600)
+    sc2.drop_opens = 1  # the first open is lost, so it's sent again after 25 s
+    send = sc2.open_replay
+    def send_then_change_handler(path: Path) -> None:
+        send(path)
+        sc2.handler = "QuickTime Player.app"
+    sc2.open_replay = send_then_change_handler
+    with pytest.raises(ViewerError, match="QuickTime Player.app"):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert len(sc2.opened) == 1
+
+
+def test_sc2_quitting_during_the_handler_lookup_isnt_restarted(tmp_path):
+    sc2 = FakeSc2(length=600)
+    calls = 0
+    def quits_on_the_second_lookup(path: Path) -> str | None:  # the first is before quitting a replay
+        nonlocal calls
+        calls += 1
+        sc2.is_running = calls < 2
+        return None
+    sc2.other_replay_handler = quits_on_the_second_lookup
+    with pytest.raises(NotRunningError):
+        viewer(sc2, tmp_path).view(target(), [Moment(60)])
+    assert sc2.opened == []
 
 
 def test_bad_moments(tmp_path):

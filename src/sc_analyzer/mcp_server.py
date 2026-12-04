@@ -63,7 +63,8 @@ RoboticsFacility).
 
 Watching a replay in StarCraft II (`view_replay`, where available) is slow and
 reading replay data is cheap: first find every moment worth seeing with the data
-tools, then ask for all of them in one `view_replay` call. Drive StarCraft II only
+tools, then ask for all of them in one `view_replay` call. On macOS the user
+starts StarCraft II from Battle.net and logs in first: it needs to be running already. Drive StarCraft II only
 through these tools (it switches replays by itself), never by computer use, and
 never quit it: the user would have to log in again. Capturing a replay
 (`capture_replay`, on Windows) saves every unit's exact state every 5 s to a file
