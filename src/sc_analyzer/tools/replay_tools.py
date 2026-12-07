@@ -6,6 +6,7 @@ on a replay parses it (about 0.1-0.5s), later calls reuse the parsed result.
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import replace
@@ -20,7 +21,7 @@ from sc_analyzer.analysis.positions import (
     estimate_player_units,
     group_estimates,
 )
-from sc_analyzer.analysis.snapshot import PlayerSnapshot, take_snapshot
+from sc_analyzer.analysis.snapshot import GameSnapshot, PlayerSnapshot, take_snapshot
 from sc_analyzer.capture import EngineReplayViewer, ReplayCapturer
 from sc_analyzer.index import Indexer
 from sc_analyzer.profile import PlayerProfile, matches_player, split_clan
@@ -53,6 +54,9 @@ _TIME_PROPERTY = {
 }
 MAX_LIST = 50
 BUILD_ORDER_DEFAULT_SPAN = seconds_to_loop(10 * 60)
+# view_replay drops per-type counts above this, keeping totals (Claude Code warns above ~10k tokens).
+COUNTS_BUDGET_BYTES = 30_000
+_BREAKDOWNS = ("army", "support_units", "structures", "structures_in_progress")
 
 _KINDS = {
     "army": frozenset({"army", "support", "other"}),
@@ -415,8 +419,14 @@ class ReplayTools:
                 "every moment worth seeing (fights from get_engagements, harassment, timings) "
                 "and their map positions, then ask for all of them in ONE call. Use images for "
                 "what the data can't show: where armies stood, formations and flanks, spells "
-                "(e.g. storms), creep, what a fight looked like. Trust the data for counts and "
-                "unit types; small units in screenshots are easy to misread.\n"
+                "(e.g. storms), creep, what a fight looked like.\n"
+                "Each moment also gives every player's units and structures in the whole game "
+                "(not just on screen) at the time shown, from the replay data: trust these for "
+                "counts and unit types, since small units in screenshots are easy to misread. "
+                "Units still training aren't in them; structures under construction are. "
+                "Workers and supply are from the game's stats sample at `stats_as_of`. For more "
+                "(bank, income, upgrades, losses), call get_game_snapshot with the moment's "
+                "`counts_at`.\n"
                 f"{slow}"
             ),
             input_schema={
@@ -777,13 +787,14 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
             "ready_in_s": result.ready_in_s,
             "message": "StarCraft II is playing through the replay once. Call again with the same moments after ready_in_s.",
         }
-    return {
-        "status": "ready",
-        "players": [
-            {"name": p.name, "you": p.pid in you, "race": p.race} | ({"color": p.color} if colors else {})
-            for p in replay.players
-        ],
-        "moments": [
+    snapshots: dict[int, GameSnapshot] = {}
+    moments = []
+    for s in result.shots:
+        loop = s.shown_loop if s.shown_loop is not None else seconds_to_loop(s.shown_seconds)
+        loop = max(0, min(loop, replay.duration_loops))
+        if loop not in snapshots:
+            snapshots[loop] = take_snapshot(replay, loop)
+        moments.append(
             {
                 "time": format_clock(seconds_to_loop(s.moment.seconds)),
                 "time_shown": format_clock(seconds_to_loop(s.shown_seconds)),
@@ -794,9 +805,58 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
                 "reused": s.reused,
             }
             | ({"wide": True} if s.moment.wide else {})
-            for s in result.shots
+            | ({} if s.clock_read else {"clock_read": False})  # time_shown is the time asked for
+            | {"counts_at": _precise_clock(loop), "players": [_counts_json(p) for p in snapshots[loop].players]}
+        )
+    out: JsonDict = {
+        "status": "ready",
+        "players": [
+            {"name": p.name, "you": p.pid in you, "race": p.race} | ({"color": p.color} if colors else {})
+            for p in replay.players
         ],
+        "moments": moments,
     }
+    if len(json.dumps(out, ensure_ascii=False).encode()) > COUNTS_BUDGET_BYTES:
+        for m in moments:
+            for p in m["players"]:
+                for key in _BREAKDOWNS:
+                    del p[key]
+        out["note"] = (
+            "Per-type counts left out to keep the result small; call get_game_snapshot at a "
+            "moment's counts_at for its breakdown."
+        )
+    return out
+
+
+def _counts_json(p: PlayerSnapshot) -> JsonDict:
+    """A player's units and structures at a view_replay moment."""
+    sampled = p.stats_loop is not None  # workers and supply come from the stats sample
+    army, support = sum(p.army.values()), sum(p.support.values())
+    workers = p.workers if sampled else None
+    return {
+        "name": p.player.name,
+        "totals": {
+            "units": army + support + p.workers if sampled else None,
+            "army_units": army,
+            "support_units": support,
+            "workers": workers,
+            "structures": sum(p.structures.values()),
+            "structures_in_progress": sum(p.structures_in_progress.values()),
+        },
+        "supply": f"{_num(p.supply_used)}/{_num(p.supply_cap)}" if sampled else None,
+        "stats_as_of": format_clock(p.stats_loop) if sampled else None,
+        "army": p.army,
+        "support_units": p.support,
+        "structures": p.structures,
+        "structures_in_progress": p.structures_in_progress,
+    }
+
+
+def _precise_clock(loop: int) -> str:
+    """A loop as "m:ss.ss", rounded down so parse_clock and seconds_to_loop give the loop back."""
+    hundredths = loop * 1000 // round(LOOPS_PER_SECOND * 10)  # loop / 22.4, in hundredths of a second
+    seconds = hundredths // 100
+    return f"{seconds // 60}:{seconds % 60:02d}.{hundredths % 100:02d}"
 
 
 def _build_order_json(b: BuildOrder, you: bool) -> JsonDict:

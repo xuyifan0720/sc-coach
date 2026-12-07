@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import math
+import secrets
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -104,6 +105,13 @@ class Shot:
     screenshot: Path
     minimap: Path
     reused: bool  # taken by an earlier call
+    clock_read: bool = True  # False: the clock couldn't be read, so shown_seconds is the moment asked for
+    shown_loop: int | None = None  # the exact game loop shown, when known (rendered through the API)
+
+
+def shared_shot(shot: Shot, m: Moment) -> Shot:
+    """`shot` for another moment that maps to the same file: same picture and time, its own note."""
+    return replace(shot, moment=replace(shot.moment, note=m.note))
 
 
 @dataclass(frozen=True)
@@ -158,9 +166,13 @@ class ReplayViewer:
                 status = self._ready(replay)
                 if status is not None:
                     return status
+                taken: dict[Path, Shot] = {}  # moments that map to the same file are taken once
                 for i in sorted(range(len(moments)), key=lambda i: moments[i].seconds):  # one forward pass
                     if shots[i] is None:
-                        shots[i] = self._take(replay, folder, moments[i])
+                        path = shot_paths(folder, moments[i])[0]
+                        if path not in taken:
+                            taken[path] = self._take(replay, folder, moments[i])
+                        shots[i] = shared_shot(taken[path], moments[i])
                 trim_cache(self._shots_dir, self._max_cache_bytes)
             return ViewResult("ready", tuple(s for s in shots if s is not None))
 
@@ -327,11 +339,18 @@ class ReplayViewer:
         screenshot, minimap = shot_paths(folder, m)
         self._screen.capture(screenshot)
         state = parse_panel(self._screen.read_text(screenshot, self._panel_region()))
-        shown = state.now if state else m.seconds
+        clock_read = state is not None and not state.busy  # while busy the clock shows the target
+        shown = state.now if clock_read else m.seconds
         self._zoom(screenshot, self._fraction(self._layout().minimap()), minimap)
-        if abs(shown - m.seconds) <= REUSE_TOLERANCE_S:  # only a shot of the right moment is reusable
-            sidecar(screenshot).write_text(json.dumps({"shown_seconds": shown, "note": m.note}))
-        return Shot(m, shown, screenshot, minimap, reused=False)
+        # Only a shot of the right moment, from a known camera position, is reusable.
+        if clock_read and m.center is not None and abs(shown - m.seconds) <= REUSE_TOLERANCE_S:
+            meta = {"shown_seconds": shown, "note": m.note, "clock_read": True, "center": list(m.center)}
+            sidecar(screenshot).write_text(json.dumps(meta))
+        else:
+            # Its own files: a later call would take this moment again into the same path,
+            # replacing the picture this call returns.
+            screenshot, minimap = _set_aside(screenshot, minimap)
+        return Shot(m, shown, screenshot, minimap, reused=False, clock_read=clock_read)
 
     def _go_to(self, seconds: int, length: int) -> None:
         """Pause the replay at `seconds`."""
@@ -440,7 +459,12 @@ class ReplayViewer:
         meta = sidecar(screenshot)
         if not (screenshot.is_file() and minimap.is_file() and meta.is_file()):
             return None
-        return Shot(m, json.loads(meta.read_text())["shown_seconds"], screenshot, minimap, reused=True)
+        saved = json.loads(meta.read_text())
+        if not saved.get("clock_read"):  # older shots may carry the time asked for, not the one shown
+            return None
+        # The saved center: another center that rounds to the same file may have taken it.
+        moment = Moment(m.seconds, tuple(saved["center"]), m.note, m.wide)
+        return Shot(moment, saved["shown_seconds"], screenshot, minimap, reused=True)
 
 
 def _same_game(state: PanelState, replay: ReplayToView) -> bool:
@@ -481,6 +505,15 @@ def shot_paths(folder: Path, m: Moment, uncentered: str = "camera") -> tuple[Pat
 
 def sidecar(screenshot: Path) -> Path:
     return screenshot.with_suffix(".json")
+
+
+def _set_aside(screenshot: Path, minimap: Path) -> tuple[Path, Path]:
+    """Move a shot that won't be reused to file names of its own."""
+    stem = f"{screenshot.stem}_{secrets.token_hex(4)}"
+    moved = screenshot.with_name(f"{stem}.png"), minimap.with_name(f"{stem}_minimap.png")
+    screenshot.replace(moved[0])
+    minimap.replace(moved[1])
+    return moved
 
 
 def trim_cache(shots_dir: Path, max_bytes: int) -> None:

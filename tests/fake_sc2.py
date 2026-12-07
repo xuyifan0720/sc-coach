@@ -43,6 +43,8 @@ class FakeSc2:
         self.drop_opens = 0
         self.ignore_clicks = 0  # like SC2 right after loading a replay: timeline clicks do nothing  # like SC2 right after leaving a replay: the open is lost
         self.keys: list[str] = []
+        self.shot_lines: list[str] | None = None  # what a moment's screenshot shows instead, e.g. an unreadable clock
+        self.captured: list[Path] = []  # moments' screenshots, in order
         self.focused = 0
         self.in_front = False
         self._captures: dict[Path, list[str]] = {}
@@ -108,6 +110,10 @@ class FakeSc2:
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (192, 120)).save(path)
         self._captures[path] = self._lines()
+        if not path.name.startswith("_"):  # the viewer's own looks at the screen are "_screen.png", "_panel.png"
+            self.captured.append(path)
+            if self.shot_lines is not None:
+                self._captures[path] = self.shot_lines
 
     def read_text(self, image: Path, region: Rect | None = None) -> list[str]:
         lines = self._captures[image]

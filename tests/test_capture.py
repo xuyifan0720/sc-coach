@@ -281,3 +281,37 @@ def test_view_replay_through_the_engine(tmp_path):
     result = specs["view_replay"].fn({"path": str(tmp_path / "game.SC2Replay"), "moments": [{"time": "5:00", "wide": True}]})
     assert result["moments"][0]["wide"] is True
     assert render.requests[-1][0]["distance"] == 60.0
+
+
+def test_the_rendered_loop_is_kept_and_reused(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    [shot] = viewer.view(GAME, [Moment(300)]).shots
+    assert shot.shown_loop == 6721  # FakeRender shows the loop after the one asked for
+    assert json.loads(sidecar(shot.screenshot).read_text())["shown_loop"] == 6721
+    [again] = viewer.view(GAME, [Moment(300)]).shots
+    assert again.reused and again.shown_loop == 6721
+
+
+def test_shots_saved_without_their_loop_are_still_reused(tmp_path):
+    viewer = engine_viewer(tmp_path, FakeRender())
+    [shot] = viewer.view(GAME, [Moment(300)]).shots
+    meta = json.loads(sidecar(shot.screenshot).read_text())
+    del meta["shown_loop"]
+    sidecar(shot.screenshot).write_text(json.dumps(meta))
+    [again] = viewer.view(GAME, [Moment(300)]).shots
+    assert again.reused and (again.shown_seconds, again.shown_loop) == (300, None)
+
+
+def test_moments_with_the_same_file_are_rendered_once(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    shots = viewer.view(GAME, [Moment(300, note="a"), Moment(300, note="b"), Moment(60, (10, 20)), Moment(60, (10.3, 19.8))]).shots
+    [request] = render.requests
+    assert [m["loop"] for m in request] == [6720, 1344]
+    assert [s.moment for s in shots] == [
+        Moment(300, (40.0, 50.0), "a"), Moment(300, (40.0, 50.0), "b"),  # where the engine put the camera
+        Moment(60, (10, 20)), Moment(60, (10, 20)),  # where it was rendered
+    ]  # fmt: skip
+    [again] = viewer.view(GAME, [Moment(60, (10.3, 19.8))]).shots
+    assert again.reused and again.moment.center == (10, 20)

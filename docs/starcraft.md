@@ -9,7 +9,7 @@ The game-backed tools use your local StarCraft II installation. `view_replay` ta
 - StarCraft II installed and **already running, logged in**, started from Battle.net. The viewer doesn't start it: SC2 started from a replay file stops at the login screen.
 - **Screen Recording** and **Accessibility** permission for the app running the MCP server. Check **System Settings → Privacy & Security** on the Mac.
 
-The tool returns local screenshot paths. The Claude Code plugin has a hook for opening them. For a standalone Claude Code MCP registration, the equivalent read permission in `~/.claude/settings.json` is `"permissions": {"allow": ["Read(~/Library/Caches/sc_analyzer/**)"]}`.
+The tool returns local screenshot paths, and with each moment every player's unit and structure counts at the time shown, from the replay file. The Claude Code plugin has a hook for opening them. For a standalone Claude Code MCP registration, the equivalent read permission in `~/.claude/settings.json` is `"permissions": {"allow": ["Read(~/Library/Caches/sc_analyzer/**)"]}`.
 
 SC2 takes over the screen, keyboard and mouse while it works. The first look at a replay plays it through once (about 7 s per game minute); after that every moment is quick. Asking for another replay quits the one showing (menu > Quit Replay) and opens the new one; SC2 itself keeps running. `replay_viewer_status` says which replay is open, and `close_replay` quits it.
 

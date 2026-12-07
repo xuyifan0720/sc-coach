@@ -1,5 +1,6 @@
 """ReplayViewer against a simulated StarCraft II (no game, no macOS calls)."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from sc_analyzer.viewer import (
     MapBounds, Moment, NeedsLoginError, NotRunningError, ReplayToView, ReplayViewer, ViewerError,
 )
 from sc_analyzer.viewer.layout import Layout
-from sc_analyzer.viewer.replay_viewer import SEEK_SPEED
+from sc_analyzer.viewer.replay_viewer import SEEK_SPEED, sidecar
 from tests.fake_sc2 import WINDOW, FakeSc2
 
 BOUNDS = MapBounds(20, 26, 158, 164)
@@ -284,3 +285,56 @@ def test_cache_is_trimmed_oldest_first(tmp_path):
     v.view(replay, [Moment(200, (60, 60))])
     total = sum(p.stat().st_size for p in (tmp_path / "shots").rglob("*") if p.is_file())
     assert total <= 3000
+
+
+def test_a_shot_whose_clock_cant_be_read_isnt_reused(tmp_path):
+    sc2, replay = FakeSc2(length=600), target()
+    v = viewer(sc2, tmp_path)
+    played_through(sc2, v, replay)
+    for lines in ([], ["5:00 > 6:00", "Seeking"]):  # unreadable; busy (the clock shows the target)
+        sc2.shot_lines = lines
+        (shot,) = v.view(replay, [Moment(300, (100, 100))]).shots
+        assert (shot.clock_read, shot.shown_seconds) == (False, 300)
+        assert not sidecar(shot.screenshot).exists()
+        assert shot.screenshot.is_file() and shot.screenshot.name != "05m00s_100_100.png"  # set aside
+
+
+def test_older_shots_without_a_read_clock_are_taken_again(tmp_path):
+    sc2, replay = FakeSc2(length=600), target()
+    v = viewer(sc2, tmp_path)
+    played_through(sc2, v, replay)
+    (first,) = v.view(replay, [Moment(300, (100, 100))]).shots
+    sidecar(first.screenshot).write_text(json.dumps({"shown_seconds": 300, "note": None}))  # as saved before
+    (again,) = v.view(replay, [Moment(300, (100, 100))]).shots
+    assert not again.reused and len(sc2.captured) == 2
+
+
+def test_a_reused_shot_reports_where_its_camera_was(tmp_path):
+    sc2, replay = FakeSc2(length=600), target()
+    v = viewer(sc2, tmp_path)
+    played_through(sc2, v, replay)
+    v.view(replay, [Moment(300, (100, 100))])
+    (again,) = v.view(replay, [Moment(300, (100.3, 99.8), "close by")]).shots  # same file
+    assert again.reused and again.moment == Moment(300, (100, 100), "close by")
+
+
+def test_moments_with_the_same_file_are_taken_once(tmp_path):
+    sc2, replay = FakeSc2(length=600), target()
+    v = viewer(sc2, tmp_path)
+    played_through(sc2, v, replay)
+    first, second = v.view(replay, [Moment(300, (100, 100), "a"), Moment(300, (100.3, 99.8), "b")]).shots
+    assert len(sc2.captured) == 1
+    assert first.screenshot == second.screenshot and first.shown_seconds == second.shown_seconds
+    assert (first.moment, second.moment) == (Moment(300, (100, 100), "a"), Moment(300, (100, 100), "b"))
+
+
+def test_shots_without_a_camera_position_keep_their_own_files(tmp_path):
+    sc2, replay = FakeSc2(length=600), target()
+    v = viewer(sc2, tmp_path)
+    played_through(sc2, v, replay)
+    (first,) = v.view(replay, [Moment(300)]).shots
+    picture = first.screenshot.read_bytes()
+    (second,) = v.view(replay, [Moment(300)]).shots
+    assert second.screenshot != first.screenshot and second.minimap != first.minimap
+    assert first.screenshot.read_bytes() == picture and first.minimap.is_file()
+    assert not sidecar(first.screenshot).exists()

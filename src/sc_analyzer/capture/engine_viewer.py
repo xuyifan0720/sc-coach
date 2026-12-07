@@ -24,6 +24,7 @@ from sc_analyzer.viewer.replay_viewer import (
     Shot,
     ViewResult,
     check_moments,
+    shared_shot,
     shot_paths,
     sidecar,
     trim_cache,
@@ -56,10 +57,15 @@ class EngineReplayViewer:
         folder = self._shots_dir / replay.replay_id[:16]
         with self._lock:
             shots: list[Shot | None] = [_saved(folder, m) for m in moments]
-            missing = [i for i, shot in enumerate(shots) if shot is None]
+            missing: dict[Path, int] = {}  # file -> first moment rendered into it
+            for i, shot in enumerate(shots):
+                if shot is None:
+                    missing.setdefault(shot_paths(folder, moments[i], UNCENTERED)[0], i)
             if missing:
-                for i, shot in zip(missing, self._render(replay, folder, [moments[i] for i in missing])):
-                    shots[i] = shot
+                rendered = dict(zip(missing, self._render(replay, folder, [moments[i] for i in missing.values()])))
+                for i, shot in enumerate(shots):
+                    if shot is None:  # moments that map to the same file share its picture
+                        shots[i] = shared_shot(rendered[shot_paths(folder, moments[i], UNCENTERED)[0]], moments[i])
                 trim_cache(self._shots_dir, self._max_cache_bytes)
             return ViewResult("ready", tuple(s for s in shots if s is not None))
 
@@ -82,11 +88,13 @@ class EngineReplayViewer:
             raise CaptureError(f"StarCraft II couldn't render the replay (log: {log}): {log_tail(log)}")
         shots = []
         for i, (m, (screenshot, minimap)) in enumerate(zip(moments, paths)):
-            shown = round(rendered[i]["loop"] / LOOPS_PER_SECOND)
+            loop = rendered[i]["loop"]
+            shown = round(loop / LOOPS_PER_SECOND)
             center = m.center or tuple(rendered[i]["center"])
-            meta = {"shown_seconds": shown, "center": center, "distance": _distance(m)}
+            meta = {"shown_seconds": shown, "shown_loop": loop, "center": center, "distance": _distance(m)}
             sidecar(screenshot).write_text(json.dumps(meta), encoding="utf-8")
-            shots.append(Shot(Moment(m.seconds, center, m.note, m.wide), shown, screenshot, minimap, reused=False))
+            moment = Moment(m.seconds, center, m.note, m.wide)
+            shots.append(Shot(moment, shown, screenshot, minimap, reused=False, shown_loop=loop))
         return shots
 
 
@@ -98,8 +106,9 @@ def _saved(folder: Path, m: Moment) -> Shot | None:
     saved = json.loads(meta.read_text(encoding="utf-8"))
     if saved.get("distance") != _distance(m):  # taken with an older camera
         return None
-    center = m.center or tuple(saved["center"])
-    return Shot(Moment(m.seconds, center, m.note, m.wide), saved["shown_seconds"], screenshot, minimap, True)
+    # The saved center: another center that rounds to the same file may have taken it.
+    moment = Moment(m.seconds, tuple(saved["center"]), m.note, m.wide)
+    return Shot(moment, saved["shown_seconds"], screenshot, minimap, True, shown_loop=saved.get("shown_loop"))
 
 
 def _distance(m: Moment) -> float:
