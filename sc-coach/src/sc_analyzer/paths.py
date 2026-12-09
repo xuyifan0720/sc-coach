@@ -6,5 +6,5 @@ from platformdirs import user_cache_path
 # AppData\Local\sc_analyzer\Cache, Linux: ~/.cache/sc_analyzer.
 CACHE_DIR = user_cache_path("sc_analyzer", appauthor=False)
 
-SHOTS_DIR = CACHE_DIR / "shots"  # view_replay's screenshots
-CAPTURES_DIR = CACHE_DIR / "captures"  # capture_replay's unit states
+SHOTS_DIR = CACHE_DIR / "shots"  # view_replay's and process_replay's screenshots
+RECORDINGS_DIR = CACHE_DIR / "recordings"  # process_replay's recordings (Windows)

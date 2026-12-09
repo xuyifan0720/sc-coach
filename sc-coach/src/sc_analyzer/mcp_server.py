@@ -61,13 +61,21 @@ To find builds from a description rather than a game ("blink robo PvT"), use
 `search_builds` with item names as the game spells them (BlinkTech,
 RoboticsFacility).
 
-Watching a replay in StarCraft II (`view_replay`, where available) is slow and
-reading replay data is cheap: first find every moment worth seeing with the data
-tools, then ask for all of them in one `view_replay` call. Drive StarCraft II only
-through these tools (it switches replays by itself), never by computer use, and
-never quit it: the user would have to log in again. Capturing a replay
-(`capture_replay`, on Windows) saves every unit's exact state every 5 s to a file
-and takes minutes per game, so pick the games with the data tools first.
+StarCraft II itself, where it's installed, works differently by platform:
+- Windows: `process_replay` records a replay with the game's own engine. Call it once
+  per game you'll look at closely, first: it records the whole game in the background (a
+  minute or a few; poll while it says "processing"), then `get_unit_positions` (exact) and
+  `get_unit_paths` answer any follow-up about where units were, at any time, without the
+  engine. Then `view_replay` renders screenshots of moments you picked from that exact
+  data; they're for showing the user, you don't need them to know positions.
+- macOS: `view_replay` can only drive the running game and take screenshots; there are
+  no exact positions or recordings on the Mac. Positions from `get_unit_positions` are
+  estimates, and the minimap and screenshots are the way to see where units were.
+  StarCraft II must already be running (the user starts it from Battle.net and logs in);
+  it switches replays by itself. Drive it only through these tools, never by computer
+  use, and never quit it: the user would have to log in again.
+Both are slow and reading replay data is cheap: first find every moment worth seeing
+with the data tools, then ask for all of them in one call.
 """
 
 logger = logging.getLogger(__name__)

@@ -14,17 +14,18 @@ from __future__ import annotations
 
 import json
 import math
+import secrets
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol
 
 from sc_analyzer.viewer.layout import Layout, MapBounds, Rect
-from sc_analyzer.viewer.maps import map_bounds
 from sc_analyzer.viewer.panel import PanelState, is_login_screen, parse_panel
 
 SEEK_SPEED = 8.0  # game seconds per second while SC2 fast-forwards (measured)
-OPEN_TIMEOUT_S = 90  # SC2 start + login + replay load
+OPEN_TIMEOUT_S = 90  # replay load, including a re-sent open
 # A jump restores the nearest checkpoint SC2 saved while playing through ("Loading"),
 # then fast-forwards from there to the target: up to ~20 s.
 SEEK_TIMEOUT_S = 45
@@ -50,6 +51,7 @@ REOPEN_AFTER_S = 25  # SC2 drops a replay opened at the wrong moment; ask again 
 MINIMAP_ZOOM = 2
 MAX_MOMENTS = 20
 DEFAULT_MAX_CACHE_BYTES = 500 * 2**20
+ACTIVE_S = 2 * 3600  # files this new may belong to a run still going on (another process's)
 
 
 class ViewerError(RuntimeError):
@@ -64,6 +66,14 @@ class NeedsLoginError(ViewerError):
         )
 
 
+class NotRunningError(ViewerError):
+    def __init__(self) -> None:
+        super().__init__(
+            "StarCraft II isn't running. Ask the user to start it from Battle.net and log in, "
+            "then call again."
+        )
+
+
 class Sc2Screen(Protocol):
     """What the viewer needs from SC2 and the OS (MacSc2Screen; a fake in tests)."""
 
@@ -71,6 +81,7 @@ class Sc2Screen(Protocol):
     def window(self) -> Rect | None: ...  # screen points
     def focus(self) -> None: ...
     def open_replay(self, path: Path) -> None: ...  # ignored by SC2 while another replay is showing
+    def other_replay_handler(self, path: Path) -> str | None: ...  # None if `open_replay` reaches SC2
     def open_replay_file(self) -> Path | None: ...  # the replay SC2 has loaded, if any
     def capture(self, path: Path) -> None: ...
     def read_text(self, image: Path, region: Rect | None = None) -> list[str]: ...  # region: window points
@@ -96,14 +107,28 @@ class Shot:
     screenshot: Path
     minimap: Path
     reused: bool  # taken by an earlier call
+    clock_read: bool = True  # False: the clock couldn't be read, so shown_seconds is the moment asked for
+    shown_loop: int | None = None  # the exact game loop shown, when known (rendered through the API)
+    units: Path | None = None  # every unit's state in that frame, one JSON line each (rendered through the API)
+    unit_rows: tuple[dict, ...] | None = None  # those lines, read while the files were safe from trimming
+
+    def files(self) -> tuple[Path, ...]:
+        return (self.screenshot, self.minimap) + ((self.units,) if self.units is not None else ())
+
+
+def shared_shot(shot: Shot, m: Moment) -> Shot:
+    """`shot` for another moment that maps to the same file: same picture and time, its own note."""
+    return replace(shot, moment=replace(shot.moment, note=m.note))
 
 
 @dataclass(frozen=True)
 class ViewResult:
-    status: str  # "ready" or "fast-forwarding"
+    status: str  # "ready"; "fast-forwarding" (Mac); "processing" or "busy" (the engine, on Windows)
     shots: tuple[Shot, ...] = ()
-    at_seconds: int | None = None  # fast-forwarding: where SC2 is now
+    at_seconds: int | None = None  # fast-forwarding or processing: where the game is now, if known
     ready_in_s: int | None = None
+    busy_with: str | None = None  # busy: the replay the engine is working on
+    elsewhere: bool = False  # processing: another program on this computer is recording the replay
 
 
 @dataclass(frozen=True)
@@ -121,6 +146,8 @@ class ReplayToView:
     length_seconds: int
     map_hash: str | None  # finds the map file, for moving the camera
     base_build: int | None = None  # the engine that plays it (EngineReplayViewer)
+    players: tuple[tuple[int, str], ...] = ()  # (pid, name), for the engine's recording
+    length_loops: int | None = None
 
 
 class ReplayViewer:
@@ -128,9 +155,10 @@ class ReplayViewer:
         self,
         screen: Sc2Screen,
         shots_dir: Path,
+        *,
+        bounds_for: Callable[[str], MapBounds | None],  # e.g. viewer.maps.map_bounds
         max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
         minimap_zoom: Callable[[Path, Rect, Path], None] | None = None,  # (screenshot, region as 0..1 fractions, out)
-        bounds_for: Callable[[str], MapBounds | None] = map_bounds,
     ) -> None:
         self._screen = screen
         self._shots_dir = shots_dir
@@ -149,10 +177,15 @@ class ReplayViewer:
                 status = self._ready(replay)
                 if status is not None:
                     return status
+                taken: dict[Path, Shot] = {}  # moments that map to the same file are taken once
                 for i in sorted(range(len(moments)), key=lambda i: moments[i].seconds):  # one forward pass
                     if shots[i] is None:
-                        shots[i] = self._take(replay, folder, moments[i])
-                trim_cache(self._shots_dir, self._max_cache_bytes)
+                        path = shot_paths(folder, moments[i])[0]
+                        if path not in taken:
+                            taken[path] = self._take(replay, folder, moments[i])
+                        shots[i] = shared_shot(taken[path], moments[i])
+                keep = frozenset(f for s in shots if s is not None for f in s.files())
+                trim_cache(self._shots_dir, self._max_cache_bytes, keep=keep)
             return ViewResult("ready", tuple(s for s in shots if s is not None))
 
     def status(self) -> ViewerStatus:
@@ -181,22 +214,39 @@ class ReplayViewer:
 
     def _ready(self, replay: ReplayToView) -> ViewResult | None:
         """None when SC2 shows this replay and has played through it; else progress."""
-        if self._screen.running():
-            self._screen.focus()
-            self._look()  # stops at the login screen
-            showing = self._screen.open_replay_file()
-            if showing is not None and _same_file(showing, replay.path):
-                # Already open (opening it again would do nothing): make sure it's played through.
-                state = self._wait_until_loaded(replay)
-                if state.busy and self._playing_through(state, replay):
-                    return self._progress(state, replay)
-                return None if self._scanned == replay.replay_id else self._play_through(replay)
-            if showing is not None:
-                self._quit_replay()
+        if not self._screen.running():
+            # Starting SC2 here would stop at its login screen; the user starts it from Battle.net.
+            raise NotRunningError()
+        self._screen.focus()
+        self._look()  # stops at the login screen
+        showing = self._screen.open_replay_file()
+        if showing is not None and _same_file(showing, replay.path):
+            # Already open (opening it again would do nothing): make sure it's played through.
+            state = self._wait_until_loaded(replay)
+            if state.busy and self._playing_through(state, replay):
+                return self._progress(state, replay)
+            return None if self._scanned == replay.replay_id else self._play_through(replay)
+        self._check_handler(replay)  # before quitting the one showing
+        if showing is not None:
+            self._quit_replay()
         self._scanned = None
-        self._screen.open_replay(replay.path)
+        self._send(replay)
         self._wait_until_loaded(replay, reopen=True)
         return self._play_through(replay)
+
+    def _send(self, replay: ReplayToView) -> None:
+        self._check_handler(replay)
+        if not self._screen.running():  # sent now, it would start SC2 at its login screen; checked last
+            raise NotRunningError()
+        self._screen.open_replay(replay.path)
+
+    def _check_handler(self, replay: ReplayToView) -> None:
+        other = self._screen.other_replay_handler(replay.path)
+        if other is not None:
+            raise ViewerError(
+                f".SC2Replay files open with {other} instead of StarCraft II's SC2Switcher. Ask the user "
+                "to set it in Finder (Get Info > Open with > Change All), then call again."
+            )
 
     def _quit_replay(self) -> None:
         """Menu > Quit Replay. SC2 goes back to its menus and stays running."""
@@ -265,8 +315,10 @@ class ReplayViewer:
         start = self._screen.now()
         deadline = start + OPEN_TIMEOUT_S
         while self._screen.now() < deadline:
+            if not self._screen.running():
+                raise NotRunningError()
             if reopen and self._screen.now() - start >= REOPEN_AFTER_S and self._screen.open_replay_file() is None:
-                self._screen.open_replay(replay.path)
+                self._send(replay)
                 reopen = False
             if self._screen.window() is not None:
                 state = self._look()
@@ -299,11 +351,18 @@ class ReplayViewer:
         screenshot, minimap = shot_paths(folder, m)
         self._screen.capture(screenshot)
         state = parse_panel(self._screen.read_text(screenshot, self._panel_region()))
-        shown = state.now if state else m.seconds
+        clock_read = state is not None and not state.busy  # while busy the clock shows the target
+        shown = state.now if clock_read else m.seconds
         self._zoom(screenshot, self._fraction(self._layout().minimap()), minimap)
-        if abs(shown - m.seconds) <= REUSE_TOLERANCE_S:  # only a shot of the right moment is reusable
-            sidecar(screenshot).write_text(json.dumps({"shown_seconds": shown, "note": m.note}))
-        return Shot(m, shown, screenshot, minimap, reused=False)
+        # Only a shot of the right moment, from a known camera position, is reusable.
+        if clock_read and m.center is not None and abs(shown - m.seconds) <= REUSE_TOLERANCE_S:
+            meta = {"shown_seconds": shown, "note": m.note, "clock_read": True, "center": list(m.center)}
+            sidecar(screenshot).write_text(json.dumps(meta))
+        else:
+            # Its own files: a later call would take this moment again into the same path,
+            # replacing the picture this call returns.
+            screenshot, minimap = _set_aside(screenshot, minimap)
+        return Shot(m, shown, screenshot, minimap, reused=False, clock_read=clock_read)
 
     def _go_to(self, seconds: int, length: int) -> None:
         """Pause the replay at `seconds`."""
@@ -412,7 +471,12 @@ class ReplayViewer:
         meta = sidecar(screenshot)
         if not (screenshot.is_file() and minimap.is_file() and meta.is_file()):
             return None
-        return Shot(m, json.loads(meta.read_text())["shown_seconds"], screenshot, minimap, reused=True)
+        saved = json.loads(meta.read_text())
+        if not saved.get("clock_read"):  # older shots may carry the time asked for, not the one shown
+            return None
+        # The saved center: another center that rounds to the same file may have taken it.
+        moment = Moment(m.seconds, tuple(saved["center"]), m.note, m.wide)
+        return Shot(moment, saved["shown_seconds"], screenshot, minimap, reused=True)
 
 
 def _same_game(state: PanelState, replay: ReplayToView) -> bool:
@@ -455,15 +519,36 @@ def sidecar(screenshot: Path) -> Path:
     return screenshot.with_suffix(".json")
 
 
-def trim_cache(shots_dir: Path, max_bytes: int) -> None:
-    """Delete the oldest files until the folder is within max_bytes."""
-    files = [p for p in shots_dir.rglob("*") if p.is_file()]
-    total = sum(p.stat().st_size for p in files)
-    for p in sorted(files, key=lambda p: p.stat().st_mtime):
+def _set_aside(screenshot: Path, minimap: Path) -> tuple[Path, Path]:
+    """Move a shot that won't be reused to file names of its own."""
+    stem = f"{screenshot.stem}_{secrets.token_hex(4)}"
+    moved = screenshot.with_name(f"{stem}.png"), minimap.with_name(f"{stem}_minimap.png")
+    screenshot.replace(moved[0])
+    minimap.replace(moved[1])
+    return moved
+
+
+def trim_cache(shots_dir: Path, max_bytes: int, keep: frozenset[Path] = frozenset(), active_s: float = ACTIVE_S) -> None:
+    """Delete the oldest files until the folder is within max_bytes. Files in `keep` (what the
+    caller is returning) and files written in the last `active_s` (another process may be
+    writing them, or about to return them) stay."""
+    now = time.time()
+    files = []
+    for p in shots_dir.rglob("*"):
+        try:
+            if p.is_file():
+                files.append((p.stat().st_mtime, p.stat().st_size, p))
+        except FileNotFoundError:  # another process trimmed it meanwhile
+            continue
+    total = sum(size for _, size, _ in files)
+    keep = {k.resolve() for k in keep}
+    for mtime, size, p in sorted(files):
         if total <= max_bytes:
             break
-        total -= p.stat().st_size
-        p.unlink()
+        if now - mtime < active_s or p.resolve() in keep:
+            continue
+        p.unlink(missing_ok=True)
+        total -= size
 
 
 def _zoom_minimap(screenshot: Path, region: Rect, out: Path) -> None:

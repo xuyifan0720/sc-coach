@@ -35,3 +35,12 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.uv]
+# The plugins run a non-editable install; rebuild it when the code changes, not only pyproject.toml.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/**/*.py" },
+    { file = "src/sc_analyzer/locations.default.json" },
+    { file = "src/sc_analyzer/capture/requirements.txt" },
+]

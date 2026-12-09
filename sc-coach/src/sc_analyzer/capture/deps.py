@@ -5,6 +5,7 @@ The SC2 API runs offline, so every depot file the replay names must be cached be
 
 import hashlib
 import os
+import secrets
 from pathlib import Path
 import sys
 import urllib.request
@@ -51,8 +52,14 @@ def fetch_dependencies(handles, cache=None, download=download):
         if hashlib.sha256(data).hexdigest() != handle.hash:
             raise ValueError(f"{handle.url} doesn't match its hash")
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
+        # A temp file of its own: two servers fetching the same file don't write into one.
+        temp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
         temp.write_bytes(data)
-        temp.replace(path)
+        try:
+            temp.replace(path)
+        except PermissionError:  # Windows: another process has the file open, having just cached it
+            temp.unlink(missing_ok=True)
+            if not (path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == handle.hash):
+                raise
         lines.append(f"downloaded {handle.type} {handle.hash} ({len(data)} bytes) from {handle.url}")
     return lines

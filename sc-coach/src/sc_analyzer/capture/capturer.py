@@ -1,7 +1,7 @@
-"""Run the SC2 API engine scripts (capture_replay, and view_replay on Windows) in their own environment."""
+"""Run the SC2 API engine script (render.py, for process_replay on Windows) in its own environment."""
 
+import atexit
 from collections.abc import Callable
-import json
 import os
 from pathlib import Path
 import shutil
@@ -10,17 +10,12 @@ import sys
 
 from . import deps
 
-ENGINE = Path(__file__).with_name("engine.py")
 REQUIREMENTS = Path(__file__).with_name("requirements.txt")
 # NumPy 1.26 in the capture dependencies supports Python up to 3.12.
 ENGINE_PYTHON = "3.12"
 DEFAULT_SC2_DIR = Path(r"C:\Program Files (x86)\StarCraft II")
-TIMEOUT_S = 3600
-# Bump when engine.py's output changes, so captures made before aren't returned as current ones.
-# 2: cloaked and burrowed units, with `cloaked` and `burrowed`.
-CAPTURE_VERSION = 2
-
-JsonDict = dict[str, object]
+TIMEOUT_S = 3 * 3600  # a long game on a slow machine
+_RUNNING: set[subprocess.Popen] = set()  # engines to stop if the server exits
 
 
 class CaptureError(Exception):
@@ -57,25 +52,38 @@ def run_logged(command: list[str], log: Path, env: dict[str, str], timeout: floa
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0  # no console flashing up
     with log.open("a", encoding="utf-8") as out:
         process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env=env, creationflags=flags)
+        _RUNNING.add(process)
         try:
             return process.wait(timeout=timeout) == 0
         except subprocess.TimeoutExpired:
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
-            else:
-                process.kill()
-            process.wait()
+            _kill(process)
             out.write(f"\ntimed out after {timeout} s\n")
             return False
+        finally:
+            _RUNNING.discard(process)
+
+
+def _kill(process: subprocess.Popen) -> None:
+    """The engine and the StarCraft II it started."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+    else:
+        process.kill()
+    process.wait()
+
+
+@atexit.register
+def _stop_engines() -> None:
+    for process in list(_RUNNING):
+        _kill(process)
 
 
 class ReplayCapturer:
-    """Re-simulates replays through the SC2 API. Each replay is captured once."""
+    """Runs a replay's own engine through the SC2 API (render.py), with its map and mods fetched."""
 
     def __init__(
         self,
         sc2_dir: Path,
-        out_dir: Path,
         uv: str,
         fetch: Callable[[Path], list[str]] | None = None,  # caches the replay's map and mods
         run: Callable[[list[str], Path, dict[str, str], float], bool] = run_logged,
@@ -84,7 +92,6 @@ class ReplayCapturer:
         cache_dir: Path | None = None,
     ) -> None:
         self._sc2_dir = sc2_dir
-        self._out_dir = out_dir
         self._uv = uv
         self._fetch = fetch or (lambda replay: deps.fetch_dependencies(deps.cache_handles(replay), cache=cache_dir))
         self._run = run
@@ -104,43 +111,6 @@ class ReplayCapturer:
         env = {**os.environ, "SC2PATH": str(self._sc2_dir)}
         return self._run(engine_command(self._uv, script, replay, *args), log, env, self._timeout)
 
-    def capture(self, replay: Path, replay_id: str, base_build: int) -> JsonDict:
-        stem = f"{replay_id[:16]}.v{CAPTURE_VERSION}"
-        output = self._out_dir / f"{stem}.game-state.jsonl"
-        summary_path = self._out_dir / f"{stem}.summary.json"
-        log = self._out_dir / f"{stem}.log"
-        if output.is_file() and summary_path.is_file():
-            return {**json.loads(summary_path.read_text(encoding="utf-8")), "cached": True}
-        ok = self.run_engine(ENGINE, replay, base_build, log, output)
-        summary = _completed(log)
-        if not ok or summary is None or not output.is_file():
-            raise CaptureError(f"The capture failed (log: {log}): {log_tail(log)}")
-        summary = {
-            "path": str(output),
-            "log": str(log),
-            "map": summary["map"],
-            "game_version": summary["game_version"],
-            "game_loops": summary["last_game_loop"],
-            "samples": summary["sample_count"],
-            "seconds_between_samples": 5,
-            "peak_units": summary["peak_units"],
-            "capture_seconds": summary["wall_seconds"],
-        }
-        summary_path.write_text(json.dumps(summary), encoding="utf-8")
-        return {**summary, "cached": False}
-
 
 def log_tail(log: Path, lines: int = 5) -> str:
     return " | ".join(log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-lines:])
-
-
-def _completed(log: Path) -> JsonDict | None:
-    """The engine's last progress line, if it says the replay was captured to the end."""
-    for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()):
-        if line.startswith("{"):
-            try:
-                stage = json.loads(line)
-            except ValueError:
-                continue
-            return stage if stage.get("stage") == "replay_complete" else None
-    return None

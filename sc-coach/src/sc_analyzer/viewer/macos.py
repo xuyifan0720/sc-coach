@@ -15,12 +15,13 @@ from pathlib import Path
 
 import Quartz
 import Vision
-from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
-from Foundation import NSURL
+from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication, NSWorkspace
+from Foundation import NSURL, NSBundle
 
-from sc_analyzer.locations import MAC_EXECUTABLE
+from sc_analyzer.locations import MAC_EXECUTABLE, mac_executables
 from sc_analyzer.viewer.layout import Rect
 
+REPLAY_HANDLER_ID = "com.blizzard.starcraft2switcher"  # SC2Switcher: hands replays to the running SC2
 _KEYCODES = {"p": 35, "f10": 109, "esc": 53}  # macOS virtual key codes
 
 
@@ -53,16 +54,16 @@ class MacSc2Screen:
     """The real SC2. See `ReplayViewer` for how it's driven."""
 
     def __init__(self, install_dir: Path) -> None:
-        self._bundle = install_dir / MAC_EXECUTABLE.parts[0]
-        self._executable = (install_dir / MAC_EXECUTABLE).resolve()
+        self._install = install_dir  # the install root or one Versions/Base<build> folder
 
     def _app(self):
         # Found by process, not NSWorkspace's app list, which also goes stale without a run loop.
-        out = subprocess.run(["pgrep", "-f", "SC2.app/Contents/MacOS/SC2"], capture_output=True, text=True).stdout
+        out = subprocess.run(["pgrep", "-f", str(MAC_EXECUTABLE)], capture_output=True, text=True).stdout
+        executables = {exe.resolve() for exe in mac_executables(self._install)}  # a patch adds a version
         for pid in out.split():
             app = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
             url = app.executableURL() if app is not None else None
-            if url is not None and Path(str(url.path())).resolve() == self._executable:
+            if url is not None and Path(str(url.path())).resolve() in executables:
                 return app
         return None
 
@@ -103,6 +104,11 @@ class MacSc2Screen:
         if self._wait_in_front(2):
             return
         # macOS may ignore activation requests from background processes; `open` isn't ignored.
+        # It would start SC2 if it had quit meanwhile, so only while that process still runs
+        # (asked fresh: isTerminated() goes stale without a run loop).
+        again = self._app()
+        if again is None or again.processIdentifier() != app.processIdentifier():
+            raise RuntimeError("StarCraft II isn't running")
         subprocess.run(["open", "-a", str(app.bundleURL().path())], check=False)
         if self._wait_in_front(3):
             return
@@ -129,8 +135,19 @@ class MacSc2Screen:
                 return Path(line[1:])
         return None
 
+    def other_replay_handler(self, path: Path) -> str | None:
+        url = NSWorkspace.sharedWorkspace().URLForApplicationToOpenURL_(NSURL.fileURLWithPath_(str(path)))
+        if url is None:
+            return "no app"
+        bundle = NSBundle.bundleWithURL_(url)
+        if bundle is not None and bundle.bundleIdentifier() == REPLAY_HANDLER_ID:
+            return None
+        return Path(str(url.path())).name
+
     def open_replay(self, path: Path) -> None:
-        subprocess.run(["open", "-a", str(self._bundle), str(path)], check=True)
+        # The registered handler hands it to the running SC2; SC2 started by Battle.net
+        # ignores replays sent to its own bundle (`open -a SC2.app`).
+        subprocess.run(["open", str(path)], check=True)
 
     def capture(self, path: Path) -> None:
         info = self._window_info()
