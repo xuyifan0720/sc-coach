@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "sc-coach",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "Coach StarCraft II players using their local replays, build orders, and match history.",
   "author": { "name": "xuyifan0720" },
