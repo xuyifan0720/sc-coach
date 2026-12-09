@@ -95,3 +95,8 @@ def test_view_replay_only_with_a_viewer(tools, viewing):
     viewer_tools = {"view_replay", "replay_viewer_status", "close_replay"}
     assert not viewer_tools & {s.name for s in tools.specs()}
     assert viewer_tools <= {s.name for s in viewing[1].specs()}
+    mac = {s.name: s for s in viewing[1].specs()}
+    assert not {"process_replay", "get_unit_paths", "capture_replay"} & set(mac)  # Windows only
+    assert mac["view_replay"].description.startswith("Screenshots of moments")
+    assert "can only drive the running game and take screenshots" in mac["view_replay"].description
+    assert "wide" not in mac["view_replay"].input_schema["properties"]["moments"]["items"]["properties"]

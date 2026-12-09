@@ -13,7 +13,7 @@ PACKAGE = Path("src/sc_analyzer")
 MODULES = (
     "__init__.py", "bootstrap.py", "locations.py", "mcp_server.py", "paths.py", "profile.py",
 )
-SUBPACKAGES = ("analysis", "builds", "capture", "index", "replay", "tools", "viewer")
+SUBPACKAGES = ("analysis", "builds", "capture", "index", "recording", "replay", "tools", "viewer")
 PACKAGE_DATA = ("locations.default.json", "capture/requirements.txt")
 
 

@@ -15,7 +15,7 @@ from mcp.client.stdio import get_default_environment
 from PIL import Image
 from platformdirs import user_cache_path
 
-from sc_analyzer.paths import SHOTS_DIR
+from sc_analyzer.paths import RECORDINGS_DIR, SHOTS_DIR
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "allow_screenshots.py"
@@ -30,8 +30,16 @@ def read(path: str) -> dict:
     return {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": path}}
 
 
-def test_screenshots_are_allowed():
-    decision = run_hook(read(str(SHOTS_DIR / "62ed0e7e7c2ce20a" / "19m36s_116_58.png")))
+@pytest.mark.parametrize(
+    "path",
+    [
+        SHOTS_DIR / "62ed0e7e7c2ce20a" / "19m36s_116_58.png",
+        SHOTS_DIR / "62ed0e7e7c2ce20a" / "19m36s_army-ab12cd34_units.jsonl",  # a moment's units
+        RECORDINGS_DIR / "62ed0e7e7c2ce20a" / "seg-3-ab12cd34.jsonl",
+    ],
+)
+def test_screenshots_and_unit_files_are_allowed(path):
+    decision = run_hook(read(str(path)))
     assert decision["hookSpecificOutput"]["permissionDecision"] == "allow"
 
 
@@ -39,7 +47,8 @@ def test_screenshots_are_allowed():
     "path",
     [
         str(SHOTS_DIR / ".." / ".." / "secret.png"),  # climbs out of the folder
-        str(SHOTS_DIR / "62ed0e7e7c2ce20a" / "19m36s.json"),  # not a screenshot
+        str(SHOTS_DIR / "62ed0e7e7c2ce20a" / "19m36s.json"),  # not a screenshot or units file
+        str(RECORDINGS_DIR / "62ed0e7e7c2ce20a" / "manifest.json"),
         str(SHOTS_DIR) + "-other/x.png",  # a folder that only starts with the same name
         str(Path.home() / "Desktop" / "shot.png"),
     ],
@@ -68,7 +77,7 @@ def test_symlink_out_of_the_folder_is_not_allowed(tmp_path, monkeypatch):
         if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
             raise
         pytest.skip("Creating Windows symlinks requires Developer Mode or a symlink privilege")
-    monkeypatch.setattr(hook, "SHOTS_DIR", shots)
+    monkeypatch.setattr(hook, "FOLDERS", (shots,))
     assert not hook.allowed(str(shots / "link.png"))
     assert hook.allowed(str(shots / "real.png"))
 
@@ -117,8 +126,10 @@ def plugin_packages(tmp_path_factory):
     codex = extracted / "codex-marketplace/sc-coach"
     assert (codex / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
     assert (codex / "src/sc_analyzer/locations.default.json").is_file()
-    for name in ("engine.py", "deps.py", "requirements.txt", "render.py"):
+    for name in ("engine.py", "deps.py", "requirements.txt", "render.py", "frames.py", "recorder.py", "locks.py", "jobs.py"):
         assert (codex / "src/sc_analyzer/capture" / name).is_file()
+    for name in ("__init__.py", "reader.py", "store.py"):
+        assert (codex / "src/sc_analyzer/recording" / name).is_file()
     for path in (private, extra_module, local_cache):
         assert not (codex / path.relative_to(stage)).exists()
     assert not (codex / "start-mcp.sh").exists()

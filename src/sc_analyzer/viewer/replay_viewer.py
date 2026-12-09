@@ -16,6 +16,7 @@ import json
 import math
 import secrets
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Protocol
@@ -50,6 +51,7 @@ REOPEN_AFTER_S = 25  # SC2 drops a replay opened at the wrong moment; ask again 
 MINIMAP_ZOOM = 2
 MAX_MOMENTS = 20
 DEFAULT_MAX_CACHE_BYTES = 500 * 2**20
+ACTIVE_S = 2 * 3600  # files this new may belong to a run still going on (another process's)
 
 
 class ViewerError(RuntimeError):
@@ -107,6 +109,11 @@ class Shot:
     reused: bool  # taken by an earlier call
     clock_read: bool = True  # False: the clock couldn't be read, so shown_seconds is the moment asked for
     shown_loop: int | None = None  # the exact game loop shown, when known (rendered through the API)
+    units: Path | None = None  # every unit's state in that frame, one JSON line each (rendered through the API)
+    unit_rows: tuple[dict, ...] | None = None  # those lines, read while the files were safe from trimming
+
+    def files(self) -> tuple[Path, ...]:
+        return (self.screenshot, self.minimap) + ((self.units,) if self.units is not None else ())
 
 
 def shared_shot(shot: Shot, m: Moment) -> Shot:
@@ -116,10 +123,12 @@ def shared_shot(shot: Shot, m: Moment) -> Shot:
 
 @dataclass(frozen=True)
 class ViewResult:
-    status: str  # "ready" or "fast-forwarding"
+    status: str  # "ready"; "fast-forwarding" (Mac); "processing" or "busy" (the engine, on Windows)
     shots: tuple[Shot, ...] = ()
-    at_seconds: int | None = None  # fast-forwarding: where SC2 is now
+    at_seconds: int | None = None  # fast-forwarding or processing: where the game is now, if known
     ready_in_s: int | None = None
+    busy_with: str | None = None  # busy: the replay the engine is working on
+    elsewhere: bool = False  # processing: another program on this computer is recording the replay
 
 
 @dataclass(frozen=True)
@@ -137,6 +146,8 @@ class ReplayToView:
     length_seconds: int
     map_hash: str | None  # finds the map file, for moving the camera
     base_build: int | None = None  # the engine that plays it (EngineReplayViewer)
+    players: tuple[tuple[int, str], ...] = ()  # (pid, name), for the engine's recording
+    length_loops: int | None = None
 
 
 class ReplayViewer:
@@ -173,7 +184,8 @@ class ReplayViewer:
                         if path not in taken:
                             taken[path] = self._take(replay, folder, moments[i])
                         shots[i] = shared_shot(taken[path], moments[i])
-                trim_cache(self._shots_dir, self._max_cache_bytes)
+                keep = frozenset(f for s in shots if s is not None for f in s.files())
+                trim_cache(self._shots_dir, self._max_cache_bytes, keep=keep)
             return ViewResult("ready", tuple(s for s in shots if s is not None))
 
     def status(self) -> ViewerStatus:
@@ -516,15 +528,27 @@ def _set_aside(screenshot: Path, minimap: Path) -> tuple[Path, Path]:
     return moved
 
 
-def trim_cache(shots_dir: Path, max_bytes: int) -> None:
-    """Delete the oldest files until the folder is within max_bytes."""
-    files = [p for p in shots_dir.rglob("*") if p.is_file()]
-    total = sum(p.stat().st_size for p in files)
-    for p in sorted(files, key=lambda p: p.stat().st_mtime):
+def trim_cache(shots_dir: Path, max_bytes: int, keep: frozenset[Path] = frozenset(), active_s: float = ACTIVE_S) -> None:
+    """Delete the oldest files until the folder is within max_bytes. Files in `keep` (what the
+    caller is returning) and files written in the last `active_s` (another process may be
+    writing them, or about to return them) stay."""
+    now = time.time()
+    files = []
+    for p in shots_dir.rglob("*"):
+        try:
+            if p.is_file():
+                files.append((p.stat().st_mtime, p.stat().st_size, p))
+        except FileNotFoundError:  # another process trimmed it meanwhile
+            continue
+    total = sum(size for _, size, _ in files)
+    keep = {k.resolve() for k in keep}
+    for mtime, size, p in sorted(files):
         if total <= max_bytes:
             break
-        total -= p.stat().st_size
-        p.unlink()
+        if now - mtime < active_s or p.resolve() in keep:
+            continue
+        p.unlink(missing_ok=True)
+        total -= size
 
 
 def _zoom_minimap(screenshot: Path, region: Rect, out: Path) -> None:

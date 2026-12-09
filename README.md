@@ -44,7 +44,7 @@ Build comparisons use up to the first six minutes and match compatible patches. 
 - [Matching and searching builds](https://github.com/xuyifan0720/sc-coach/blob/main/docs/builds.md): how `compare_builds` scores similar builds and how `search_builds` ranks builds for a description.
 - [Fights, harassment and unit positions](https://github.com/xuyifan0720/sc-coach/blob/main/docs/fights.md): how fights and harassment are found in a replay, and how unit positions are estimated between the few recorded ones.
 - [Replay analysis](https://github.com/xuyifan0720/sc-coach/blob/main/docs/analysis.md): the replay index and pro replay packs.
-- [Working with StarCraft II itself](https://github.com/xuyifan0720/sc-coach/blob/main/docs/starcraft.md): `view_replay` on macOS and Windows, and `capture_replay` (exact unit states, Windows).
+- [Working with StarCraft II itself](https://github.com/xuyifan0720/sc-coach/blob/main/docs/starcraft.md): `process_replay` on Windows (records every unit's exact state) and `view_replay` (renders moments on Windows; screenshots only on macOS).
 - [Development](https://github.com/xuyifan0720/sc-coach/blob/main/docs/development.md): commands, test fixtures, and the code layout.
 - [Design notes](https://github.com/xuyifan0720/sc-coach/blob/main/docs/design.md): how and why things are built the way they are.
 

@@ -12,12 +12,13 @@ from typing import Any
 from mcp.server.lowlevel import Server
 
 from sc_analyzer.analysis.build_parser import same_patches
-from sc_analyzer.capture import EngineReplayViewer, ReplayCapturer, find_uv
+from sc_analyzer.capture import EngineJobs, EngineReplayViewer, ReplayCapturer, find_uv
 from sc_analyzer.index import INDEX_DB, Indexer, ReplayIndex
 from sc_analyzer.locations import Locations, SETUP_TOOL
 from sc_analyzer.mcp_server import MCP_INSTRUCTIONS, create_server
-from sc_analyzer.paths import CAPTURES_DIR, SHOTS_DIR
+from sc_analyzer.paths import RECORDINGS_DIR, SHOTS_DIR
 from sc_analyzer.profile import DEFAULT_CONFIG_PATH, PlayerProfile, ReplayConfigError, load_profile
+from sc_analyzer.recording import RecordingStore
 from sc_analyzer.replay import ReplayCache
 from sc_analyzer.replay.library import baseline_replay_dirs
 from sc_analyzer.tools import ReplayTools
@@ -29,11 +30,12 @@ logger = logging.getLogger(__name__)
 
 def build_replay_viewer(
     capturer: ReplayCapturer | None, sc2_dir: Path | None, cache_dirs: tuple[Path, ...],
+    jobs: EngineJobs | None = None,
 ) -> ReplayViewer | EngineReplayViewer | None:
-    """Screenshots of moments: by driving StarCraft II on a Mac, or rendered through the SC2 API
-    where the capturer runs it (Windows). None where neither is possible."""
+    """Screenshots of moments: by driving StarCraft II on a Mac, or recorded and rendered through
+    the SC2 API where the capturer runs it (Windows). None where neither is possible."""
     if capturer is not None:
-        return EngineReplayViewer(capturer, SHOTS_DIR)
+        return EngineReplayViewer(capturer, SHOTS_DIR, RecordingStore(RECORDINGS_DIR), jobs)
     if sys.platform != "darwin" or sc2_dir is None:
         return None
     from sc_analyzer.viewer.macos import MacSc2Screen
@@ -48,7 +50,7 @@ def build_replay_capturer(sc2_dir: Path | None, cache_dir: Path | None) -> Repla
     uv = find_uv()
     if sc2_dir is None or uv is None:
         return None
-    return ReplayCapturer(sc2_dir, CAPTURES_DIR, uv, cache_dir=cache_dir)
+    return ReplayCapturer(sc2_dir, uv, cache_dir=cache_dir)
 
 
 def build_indexer(replay_dirs: list[Path], profile: PlayerProfile) -> Indexer:
@@ -66,6 +68,7 @@ def build_replay_tools(
     locations: Locations | None = None,
     *,
     refresh_index: bool = False,
+    jobs: EngineJobs | None = None,  # the server's: engine runs outlive rebuilt tools
 ) -> ReplayTools:
     locations = locations if locations is not None else Locations.read()
     replay_dirs = locations.replay_dirs()
@@ -89,9 +92,8 @@ def build_replay_tools(
         cache if cache is not None else ReplayCache(),
         replay_dirs=replay_dirs,
         profile=profile,
-        viewer=build_replay_viewer(capturer, sc2_dir, cache_dirs),
+        viewer=build_replay_viewer(capturer, sc2_dir, cache_dirs, jobs),
         indexer=indexer,
-        capturer=capturer,
         same_patches=patches,
     )
 
@@ -99,6 +101,7 @@ def build_replay_tools(
 def build_mcp_server() -> Server[Any]:
     """Build the shared server for desktop MCP clients."""
     cache = ReplayCache()
+    jobs = EngineJobs()
     lock = threading.Lock()
     active_locations = None
     active_config_mtime = None
@@ -120,7 +123,7 @@ def build_mcp_server() -> Server[Any]:
                     logger.warning("%s", exc)
                 locations = active_locations or Locations()
             if locations != active_locations or config_mtime() != active_config_mtime:
-                tools = build_replay_tools(cache, locations=locations, refresh_index=True)
+                tools = build_replay_tools(cache, locations=locations, refresh_index=True, jobs=jobs)
                 active_specs = (SETUP_TOOL, *tools.specs())
                 active_locations = locations
                 active_config_mtime = config_mtime()

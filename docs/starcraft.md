@@ -1,8 +1,8 @@
 # Working with StarCraft II itself
 
-The game-backed tools use your local StarCraft II installation. `view_replay` takes screenshots on macOS and Windows. `capture_replay` records unit states on Windows. The file-based analysis tools work with replay files alone.
+The game-backed tools use your local StarCraft II installation, and they differ by platform because of what the game allows. On Windows, `process_replay` runs a replay through StarCraft II's own engine and records every unit's exact state through the whole game, and `view_replay` renders moments with the same engine. On macOS the engine can't be run as a program, so `view_replay` can only drive the running game and take screenshots; unit positions there are estimates from the replay file. The file-based analysis tools work with replay files alone, everywhere.
 
-## Looking at replays in StarCraft II (macOS)
+## Looking at replays in StarCraft II (macOS: screenshots only)
 
 `view_replay` opens a replay in StarCraft II, jumps to the requested moments and saves screenshots under `~/Library/Caches/sc_analyzer/shots/`. It needs:
 
@@ -13,21 +13,18 @@ The tool returns local screenshot paths, and with each moment every player's uni
 
 SC2 takes over the screen, keyboard and mouse while it works. The first look at a replay plays it through once (about 7 s per game minute); after that every moment is quick. Asking for another replay quits the one showing (menu > Quit Replay) and opens the new one; SC2 itself keeps running. `replay_viewer_status` says which replay is open, and `close_replay` quits it.
 
-## Recording unit states (Windows)
+## Recording and rendering replays (Windows)
 
-On Windows with StarCraft II installed, `capture_replay` records every unit's exact state through a whole replay. StarCraft II re-simulates the game through its API, and the position, HP, shields, energy and build progress of each unit of both players are saved every 5 s of game time, with fog of war off and cloaked and burrowed units included. Replay files themselves record positions only now and then (see the [design notes](design.md)).
+On Windows with StarCraft II installed, `process_replay` runs a replay through the game's own engine (`src/sc_analyzer/capture/render.py`, in its own environment). The first call on a game records the whole game: every unit of both players, about every 0.7 s of game time (position, HP, shields, energy, build progress, cloaked and burrowed state, cargo), with fog of war off. After that, `get_unit_positions` answers from the recording (exact, marked `source: recording`) and `get_unit_paths` shows how units moved, at any time in the game, without starting StarCraft II again. Replay files themselves record positions only now and then (see the [design notes](design.md)).
 
-The tool writes a JSON-lines file under `AppData\Local\sc_analyzer\Cache\captures\` and returns its path with a summary. It doesn't return the data itself. Each replay is captured once. An 8-minute replay took several minutes in testing. StarCraft II runs in its own window.
+`view_replay` renders the moments it's given, in a separate engine run that doesn't need the recording: a screenshot and a 2x minimap each, plus every unit's state in that exact frame (`units_file`, and `army_groups` per player in the answer), under `AppData\Local\sc_analyzer\Cache\shots\`. Record first, then pick the moments from exact positions. Screenshots need a visible window, so this run plays the game visibly from the start to the latest new moment: up to a few minutes for moments late in a long game. Recordings are under `...\Cache\recordings\` (about 2 MB per 8 minutes of game; the oldest go beyond 2 GB). It needs no login, and nothing is clicked or read off the screen.
 
-- **Engine.** The engine (`src/sc_analyzer/capture/engine.py`) uses PySC2, which needs Python 3.12. uv runs it in its own environment, from the pinned `requirements.txt` next to it. The first capture downloads that environment.
+Both run in the background, one at a time; recording runs in a StarCraft II window that minimizes itself once the replay has loaded (minimized, the game skips most of its drawing). Until a run is done the tool answers `processing` with an estimate (or `busy` while the other kind of run works), and Claude calls again. On a test machine without a graphics card an 8-minute game took about 1 minute to record, and a 27-minute game 3 minutes. Only 1v1 games are processed.
+
+- **Engine.** The engine uses PySC2, which needs Python 3.12. uv runs it in its own environment, from the pinned `requirements.txt` next to it. The first run downloads that environment.
 - **Game build.** The replay's game build must be installed: Battle.net keeps one `Versions\BaseNNNNN` folder per patch it has downloaded.
 - **Maps.** Missing map and mod files are downloaded from Blizzard's depot first, because the API runs offline. With a custom Battle.net cache, save its location through setup or set `SC2_BATTLENET_CACHE` to the directory already used by the game.
 - **Location.** Ask either client to set up SC2 Coach and give it your StarCraft II installation folder if it isn't detected. You can also set `SC2PATH`.
-
-## Looking at replays in StarCraft II (Windows)
-
-On Windows, `view_replay` has the same interface as on macOS, but StarCraft II renders each moment through its API instead of being driven on screen. Each call starts the replay's own engine in a window (`src/sc_analyzer/capture/render.py`, in the capture environment), plays the replay from the start to the last moment asked for, and saves a screenshot and a 2x minimap per moment under `AppData\Local\sc_analyzer\Cache\shots\`. It has the same requirements as `capture_replay`, needs no login, and nothing is clicked or read off the screen.
-
 - **Camera.** It goes to a moment's `center`, or without one to the biggest group of army units (workers and buildings if there's no army yet). The response gives the position used.
-- **Images.** The game view without its interface, about 30 map units across: a little wider than the game's own camera. A moment marked `wide` is shot from farther out (about 40 across, a whole base) with smaller units. Screenshots are brightened, because many maps render dark. The images don't use the replay's player colors, so the response leaves out `color`.
-- **Reuse.** The game is deterministic, so every shot is saved and reused, with or without a `center`.
+- **Images.** The game view without its interface, about 30 map units across: a little wider than the game's own camera. A moment marked `wide` is shot from farther out (about 40 across, a whole base) with smaller units. Screenshots are brightened, because many maps render dark. The images don't use the replay's player colors, so the response gives player ids (the `owner` in the unit data) instead of `color`.
+- **Reuse.** The game is deterministic, so every recording and every shot is saved and reused, with or without a `center`.

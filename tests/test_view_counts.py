@@ -108,13 +108,24 @@ def test_a_sampled_zero_stays_zero():
 
 
 def test_over_the_budget_only_totals_are_kept(monkeypatch):
-    monkeypatch.setattr("sc_analyzer.tools.replay_tools.COUNTS_BUDGET_BYTES", 500)
+    monkeypatch.setattr("sc_analyzer.tools.replay_tools.COUNTS_BUDGET_BYTES", 1500)
     result = counts(shot(150), shot(300))
     assert "get_game_snapshot" in result["note"]
     for moment in result["moments"]:
         for p in moment["players"]:
             assert set(p) == {"name", "totals", "supply", "stats_as_of"}
     assert players(result["moments"][0])[0]["totals"]["army_units"] == 1
+
+
+def test_then_the_last_moments_lose_their_counts_but_mac_screenshots_stay(monkeypatch):
+    monkeypatch.setattr("sc_analyzer.tools.replay_tools.COUNTS_BUDGET_BYTES", 1200)
+    result = counts(shot(150), shot(300))
+    first, last = result["moments"]
+    assert "players" in first and "players" not in last and last["counts_at"]
+    monkeypatch.setattr("sc_analyzer.tools.replay_tools.COUNTS_BUDGET_BYTES", 300)
+    result = counts(shot(150), shot(300))
+    assert len(result["moments"]) == 2 and "left_out" not in result  # retaken elsewhere: never left out
+    assert all(m["screenshot"] for m in result["moments"])
 
 
 def test_a_long_late_game_stays_under_the_budget():

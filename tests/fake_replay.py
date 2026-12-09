@@ -35,6 +35,7 @@ REPLAY = ParsedReplay(
         ReplayPlayer(PROTOSS, "Me", "", "Protoss", "Win", "1-S2-1-1111111", "Blue"),
     ),
     units=UNITS,
+    game_type="1v1",
     stats={
         # The game's samples: the first at loop 1, then every 160 loops (here, a few).
         TERRAN: (_stats(1, 12, 12), _stats(2560, 16, 18), _stats(6560, 0, 1)),  # every SCV lost by 5:00
