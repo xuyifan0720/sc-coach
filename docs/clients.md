@@ -40,7 +40,7 @@ claude plugin marketplace add xuyifan0720/sc-coach
 claude plugin install sc-coach@sc-analyzer
 ```
 
-For a fixed release, use `xuyifan0720/sc-coach#v0.1.0` as the marketplace source. For a local source checkout, pass its path to `claude plugin marketplace add`. Run `claude plugin validate .` in that checkout to check the manifest.
+For a fixed release, use `xuyifan0720/sc-coach#v0.2.0` as the marketplace source. For a local source checkout, pass its path to `claude plugin marketplace add`. Run `claude plugin validate .` in that checkout to check the manifest.
 
 Claude Code uses a separate data directory for its environment and shares replay settings with Codex. Its screenshot hook allows PNGs under the plugin's screenshot cache. Open a new chat with SC2 Coach enabled and ask **“Set up SC2 Coach”** or **“Review my last game.”**
 
