@@ -893,7 +893,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/11/c5/2397d68e85707f20b
 
 [[package]]
 name = "sc-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
