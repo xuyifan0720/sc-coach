@@ -1,26 +1,29 @@
-"""capture_replay and view_replay on Windows without StarCraft II: what runs the engine scripts
-around them, and dependency fetching."""
+"""process_replay on Windows without StarCraft II: the engine run around render.py (a fake that
+writes what it would), the background job, the shot files, and dependency fetching."""
 
 from dataclasses import dataclass
 import hashlib
 import json
+import os
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-from sc_analyzer.capture import CaptureError, EngineReplayViewer, ReplayCapturer, deps, find_sc2_dir, find_uv
-from sc_analyzer.capture.capturer import ENGINE, REQUIREMENTS
-from sc_analyzer.capture.engine_viewer import RENDER
-from sc_analyzer.replay.model import ParsedReplay, ReplayPlayer
+from sc_analyzer.capture import CaptureError, EngineJobs, EngineReplayViewer, ReplayCapturer, capturer as capturer_module, deps, find_sc2_dir, find_uv
+from sc_analyzer.capture import engine_viewer as engine_viewer_module
+from sc_analyzer.capture.capturer import REQUIREMENTS
+from sc_analyzer.capture.engine_viewer import RENDER, SAMPLE_LOOPS
+from sc_analyzer.capture.locks import file_lock
+from sc_analyzer.capture.recorder import Recorder
+from sc_analyzer.recording import RecordingStore
 from sc_analyzer.tools import ReplayTools
 from sc_analyzer.viewer import Moment, ReplayToView
-from sc_analyzer.viewer.replay_viewer import sidecar
+from tests.fake_replay import LENGTH_LOOPS, REPLAY, REPLAY_ID, FakeReplayCache
 
-REPLAY_ID = "ab12" * 16
-COMPLETE = {
-    "stage": "replay_complete", "map": "Rainfall LE", "game_version": "5.0.17.98745", "engine_build": 98745,
-    "last_game_loop": 10771, "sample_count": 98, "peak_units": 154, "wall_seconds": 205.94,
-}  # fmt: skip
+PLAYERS = ((1, "SpeCial"), (2, "Me"))
+GAME = ReplayToView(Path("game.SC2Replay"), REPLAY_ID, 481, None, 98745, players=PLAYERS, length_loops=LENGTH_LOOPS)
 
 
 def install_sc2(root: Path, *builds: int) -> Path:
@@ -31,92 +34,99 @@ def install_sc2(root: Path, *builds: int) -> Path:
     return root
 
 
-class FakeEngine:
-    """Stands in for `uv run ... engine.py`: writes the output and the engine's progress lines."""
+def units_at(loop):
+    """What the fake engine sees: two Marines walking east, a Stalker, an SCV, and a Medivac with a Marine inside."""
+    walk = loop / 100
+    return [
+        {"id": 1, "owner": 1, "type": "Marine", "x": 40.0 + walk, "y": 50.0, "hp": 45.0},
+        {"id": 2, "owner": 1, "type": "Marine", "x": 41.0 + walk, "y": 50.0, "hp": 45.0},
+        {"id": 5, "owner": 1, "type": "SCV", "x": 20.0, "y": 20.0},
+        {"id": 6, "owner": 1, "type": "Medivac", "x": 60.0, "y": 60.0},
+        {"id": 7, "owner": 1, "type": "Marine", "in": 6, "hp": 45.0},
+        {"id": 3, "owner": 2, "type": "Stalker", "x": 80.0, "y": 30.0, "shield": 80.0},
+    ]
 
-    def __init__(self, lines=(json.dumps(COMPLETE),), ok=True):
-        self.lines, self.ok, self.calls = lines, ok, []
+
+class FakeRender:
+    """Stands in for `uv run ... render.py`: records the game (a real recording of units_at) and
+    saves each requested moment, auto-centering on (40, 50), as render.py would."""
+
+    def __init__(self, stop_after=None, ok=True):
+        self.requests, self.stop_after, self.ok = [], stop_after, ok
 
     def __call__(self, command, log, env, timeout):
-        self.calls.append((command, env))
-        if self.ok:
-            Path(command[-1]).write_text('{"map": "Rainfall LE"}\n')
+        assert command[-3] == str(RENDER)
+        request = json.loads(Path(command[-1]).read_text())
+        self.requests.append(request)
         with log.open("a") as out:
-            out.write("\n".join(self.lines) + "\n")
-        return self.ok
+            record = request["record"]
+            if record is not None:
+                with file_lock(record["lock"], blocking=False) as acquired:
+                    if not acquired:
+                        out.write('{"stage": "recording_elsewhere"}\n')
+                    else:
+                        out.write('{"stage": "replay_started", "recording": true}\n')
+                        recorder = Recorder(record["folder"], record["token"], record["sample_loops"], record["keyframe_loops"], {
+                            "replay_id": request["replay_id"], "base_build": 98745, "duration_loops": LENGTH_LOOPS, "players": request["players"],
+                        })  # fmt: skip
+                        for loop in [*range(0, LENGTH_LOOPS, record["sample_loops"]), LENGTH_LOOPS]:
+                            recorder.observe(loop, units_at(loop))
+                        recorder.finish(LENGTH_LOOPS - record["sample_loops"], {p["pid"] for p in request["players"]})
+                        recorder.close()
+                        out.write('{"stage": "recorded"}\n')
+            if request["moments"]:
+                out.write('{"stage": "replay_started", "recording": false}\n')
+            for i, moment in enumerate(request["moments"][: self.stop_after]):
+                Path(moment["screenshot"]).write_bytes(b"png")
+                Path(moment["minimap"]).write_bytes(b"png")
+                loop = moment["loop"] + 1
+                Path(moment["units"]).write_text("".join(json.dumps(r) + "\n" for r in units_at(loop)))
+                shot = {"stage": "shot", "index": i, "loop": loop, "center": moment["center"] or [40.0, 50.0], "group": 2}
+                out.write(json.dumps(shot) + "\n")
+        return self.ok and self.stop_after is None
 
 
 def capturer(tmp_path, engine, *builds, fetch=lambda replay: ["cached s2ma a697c634"]):
     sc2 = install_sc2(tmp_path / "StarCraft II", *builds)
-    return ReplayCapturer(sc2, tmp_path / "captures", "uv", fetch=fetch, run=engine)
+    return ReplayCapturer(sc2, "uv", fetch=fetch, run=engine)
 
 
-def test_a_capture_runs_the_engine_in_its_own_environment_and_saves_a_summary(tmp_path):
-    engine = FakeEngine()
-    result = capturer(tmp_path, engine, 98745).capture(tmp_path / "game.SC2Replay", REPLAY_ID, 98745)
+def at_once(work):
+    work()
 
-    [(command, env)] = engine.calls
-    output = tmp_path / "captures" / f"{REPLAY_ID[:16]}.v2.game-state.jsonl"
-    assert command == [
-        "uv", "run", "--no-project", "--python", "3.12", "--with-requirements", str(REQUIREMENTS),
-        "python", str(ENGINE), str(tmp_path / "game.SC2Replay"), str(output),
-    ]  # fmt: skip
+
+def engine_viewer(tmp_path, render, jobs=None, builds=(98745,)):
+    sc2 = tmp_path / "StarCraft II"
+    capture = ReplayCapturer(sc2 if sc2.exists() else install_sc2(sc2, *builds), "uv", fetch=lambda replay: ["cached s2ma a697c634"], run=render)
+    return EngineReplayViewer(capture, tmp_path / "cache" / "shots", RecordingStore(tmp_path / "cache" / "recordings"), jobs or EngineJobs(spawn=at_once))
+
+
+# --- the engine's environment ---
+
+
+def test_the_engine_runs_in_its_own_environment(tmp_path):
+    render = FakeRender()
+    calls = []
+
+    def run(command, log, env, timeout):
+        calls.append((command, env))
+        return render(command, log, env, timeout)
+
+    engine_viewer(tmp_path, run).view(GAME, [Moment(60)])
+    [(command, env)] = calls
+    assert command[:8] == ["uv", "run", "--no-project", "--python", "3.12", "--with-requirements", str(REQUIREMENTS), "python"]
+    assert command[8] == str(RENDER) and command[9] == "game.SC2Replay"
     assert env["SC2PATH"] == str(tmp_path / "StarCraft II")
-    assert result == {
-        "path": str(output),
-        "log": str(tmp_path / "captures" / f"{REPLAY_ID[:16]}.v2.log"),
-        "map": "Rainfall LE",
-        "game_version": "5.0.17.98745",
-        "game_loops": 10771,
-        "samples": 98,
-        "seconds_between_samples": 5,
-        "peak_units": 154,
-        "capture_seconds": 205.94,
-        "cached": False,
-    }
-    assert Path(result["log"]).read_text().startswith("cached s2ma a697c634\n")
-
-
-def test_a_replay_is_captured_once(tmp_path):
-    engine = FakeEngine()
-    capture = capturer(tmp_path, engine, 98745)
-    first = capture.capture(tmp_path / "game.SC2Replay", REPLAY_ID, 98745)
-    again = capture.capture(tmp_path / "copy.SC2Replay", REPLAY_ID, 98745)
-    assert len(engine.calls) == 1
-    assert again == {**first, "cached": True}
-
-
-def test_a_capture_from_an_older_engine_is_made_again(tmp_path):
-    old = tmp_path / "captures" / f"{REPLAY_ID[:16]}.game-state.jsonl"  # version 1: no cloaked units
-    old.parent.mkdir()
-    old.write_text("{}\n")
-    old.with_name(f"{REPLAY_ID[:16]}.summary.json").write_text("{}")
-    engine = FakeEngine()
-    result = capturer(tmp_path, engine, 98745).capture(tmp_path / "game.SC2Replay", REPLAY_ID, 98745)
-    assert len(engine.calls) == 1 and result["cached"] is False
+    log = next((tmp_path / "cache" / "shots" / REPLAY_ID[:16]).glob("_render-*.log"))
+    assert log.read_text().startswith("cached s2ma a697c634\n")
 
 
 def test_the_engine_matching_the_replay_must_be_installed(tmp_path):
-    engine = FakeEngine()
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render, builds=(98745, 99001))
     with pytest.raises(CaptureError, match="needs StarCraft II build 98310, and this computer has 98745, 99001"):
-        capturer(tmp_path, engine, 98745, 99001).capture(tmp_path / "old.SC2Replay", REPLAY_ID, 98310)
-    assert engine.calls == []
-
-
-def test_a_failed_capture_reports_the_end_of_its_log_and_can_be_retried(tmp_path):
-    failing = FakeEngine(lines=['{"stage": "engine_ready"}', "ConnectError: Failed to connect to the SC2 websocket"], ok=False)
-    capture = capturer(tmp_path, failing, 98745)
-    with pytest.raises(CaptureError, match="Failed to connect to the SC2 websocket"):
-        capture.capture(tmp_path / "game.SC2Replay", REPLAY_ID, 98745)
-    capture._run = FakeEngine()
-    assert capture.capture(tmp_path / "game.SC2Replay", REPLAY_ID, 98745)["cached"] is False
-
-
-def test_an_engine_that_stops_early_fails_the_capture(tmp_path):
-    with pytest.raises(CaptureError, match="replay_started"):
-        capturer(tmp_path, FakeEngine(lines=['{"stage": "replay_started"}']), 98745).capture(
-            tmp_path / "game.SC2Replay", REPLAY_ID, 98745
-        )
+        viewer.record(GAME.__class__(**{**GAME.__dict__, "base_build": 98310}))
+    assert render.requests == []
 
 
 def test_starcraft_and_uv_are_found_from_the_environment(tmp_path):
@@ -126,21 +136,342 @@ def test_starcraft_and_uv_are_found_from_the_environment(tmp_path):
     assert find_uv({"UV": r"C:\Users\me\.local\bin\uv.exe"}) == r"C:\Users\me\.local\bin\uv.exe"
 
 
-class OneReplayCache:
-    def get(self, path):
-        return ParsedReplay(
-            replay_id=REPLAY_ID, map_name="Rainfall LE", game_version="5.0.17.98745", base_build=98745,
-            duration_loops=10771, players=(ReplayPlayer(1, "SpeCial", "", "Terran", "Win", "", "Blue"),), units=(),
-        )  # fmt: skip
+def test_the_engine_scripts_need_nothing_from_this_project():
+    folder = RENDER.parent
+    for name in ("render.py", "engine.py", "frames.py", "recorder.py", "locks.py"):
+        assert "sc_analyzer" not in (folder / name).read_text().split('"""', 2)[2]  # they run in their own environment
 
 
-def test_capture_replay_is_a_tool_only_with_a_capturer(tmp_path):
-    engine = FakeEngine()
-    tools = ReplayTools(OneReplayCache(), capturer=capturer(tmp_path, engine, 98745))
-    spec = next(s for s in tools.specs() if s.name == "capture_replay")
-    result = spec.fn({"path": str(tmp_path / "game.SC2Replay")})
-    assert result["samples"] == 98 and engine.calls
-    assert "capture_replay" not in {s.name for s in ReplayTools(OneReplayCache()).specs()}
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_engines_still_running_are_stopped_when_the_server_exits(platform, monkeypatch):
+    class Process:
+        pid, killed, waited = 4321, False, False
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return 0
+
+    commands = []
+    monkeypatch.setattr(capturer_module.sys, "platform", platform)
+    monkeypatch.setattr(capturer_module.subprocess, "run", lambda args, **kw: commands.append(args))
+    process = Process()
+    capturer_module._RUNNING.add(process)
+    try:
+        capturer_module._stop_engines()
+    finally:
+        capturer_module._RUNNING.discard(process)
+    if platform == "win32":  # the engine and the StarCraft II it started
+        assert commands == [["taskkill", "/F", "/T", "/PID", "4321"]] and not process.killed
+    else:
+        assert commands == [] and process.killed
+    assert process.waited
+
+
+# --- recording and rendering ---
+
+
+def test_recording_is_a_run_of_its_own(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    result = viewer.record(GAME)
+
+    [request] = render.requests
+    assert request["replay_id"] == REPLAY_ID
+    assert request["players"] == [{"pid": 1, "name": "SpeCial"}, {"pid": 2, "name": "Me"}]
+    assert request["record"]["sample_loops"] == SAMPLE_LOOPS
+    assert request["record"]["lock"] == str(viewer.recordings.writer_lock(REPLAY_ID))
+    assert request["moments"] == []  # render.py minimizes an engine that only records
+    assert (result.status, result.shots) == ("ready", ()) and viewer.recordings.manifest(REPLAY_ID) is not None
+
+
+def test_screenshots_dont_need_the_recording(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    result = viewer.view(GAME, [Moment(400, (80, 30), "fight"), Moment(300)])
+
+    [request] = render.requests
+    assert request["record"] is None and viewer.recordings.manifest(REPLAY_ID) is None
+    assert [(m["loop"], m["center"], m["distance"]) for m in request["moments"]] == [(8960, [80, 30], 45.0), (6720, None, 45.0)]
+    token = Path(request["moments"][0]["units"]).stem.split("-")[-1].removesuffix("_units")
+    assert Path(request["moments"][0]["screenshot"]).name == f"06m40s_80_30-{token}.png"  # files of this run's own
+    assert result.status == "ready"
+    fight, army = result.shots
+    assert (fight.moment, fight.shown_loop, fight.reused) == (Moment(400, (80, 30), "fight"), 8961, False)
+    assert army.moment.center == (40.0, 50.0)  # where the engine put the camera
+    assert {r["id"] for r in fight.unit_rows} == {1, 2, 3, 5, 6, 7} and fight.units.name.endswith("_units.jsonl")
+
+
+def test_shots_are_reused(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    viewer.view(GAME, [Moment(300)])
+    again = viewer.view(GAME, [Moment(300, note="again"), Moment(60, (10, 20))])
+
+    assert len(render.requests) == 2
+    assert [m["loop"] for m in render.requests[1]["moments"]] == [1344]  # only the new one
+    reused, new = again.shots
+    assert (reused.reused, reused.moment) == (True, Moment(300, (40.0, 50.0), "again"))
+    assert new.reused is False
+    assert viewer.view(GAME, [Moment(300)]).shots[0].reused and len(render.requests) == 2
+
+
+def test_a_game_is_recorded_once(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    assert viewer.record(GAME).status == "ready"
+    assert viewer.record(GAME).status == "ready" and len(render.requests) == 1  # no engine needed
+    viewer.view(GAME, [Moment(300)])
+    assert render.requests[1]["record"] is None  # screenshots never record
+
+
+def test_screenshots_need_a_moment(tmp_path):
+    with pytest.raises(ValueError, match="at least one moment"):
+        engine_viewer(tmp_path, FakeRender()).view(GAME, [])
+
+
+def test_wide_moments_are_rendered_farther_out_and_saved_apart(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    viewer.view(GAME, [Moment(300, (80, 30))])
+    result = viewer.view(GAME, [Moment(300, (80, 30), wide=True), Moment(300, (80, 30))])
+
+    [wide] = render.requests[1]["moments"]  # the close-up was reused
+    assert wide["distance"] == 60.0 and Path(wide["screenshot"]).name.startswith("05m00s_80_30_wide-")
+    assert [(s.moment.wide, s.reused) for s in result.shots] == [(True, False), (False, True)]
+
+
+def pointer(tmp_path, stem="05m00s_army"):
+    return tmp_path / "cache" / "shots" / REPLAY_ID[:16] / f"{stem}.json"
+
+
+@pytest.mark.parametrize("damage", [
+    lambda meta: meta | {"distance": 0},  # another camera
+    lambda meta: meta | {"version": 1},  # before units were saved
+    lambda meta: meta | {"observer": 1},
+    lambda meta: {k: v for k, v in meta.items() if k != "shown_loop"},
+    lambda meta: "{not json",
+])  # fmt: skip
+def test_a_shot_that_isnt_complete_and_current_is_rendered_again(tmp_path, damage):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    viewer.view(GAME, [Moment(300)])
+    meta = json.loads(pointer(tmp_path).read_text())
+    changed = damage(meta)
+    pointer(tmp_path).write_text(changed if isinstance(changed, str) else json.dumps(changed))
+    assert viewer.view(GAME, [Moment(300)]).shots[0].reused is False
+    assert len(render.requests) == 2
+
+
+def test_a_shot_whose_files_are_gone_is_rendered_again(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    [shot] = viewer.view(GAME, [Moment(300)]).shots
+    shot.units.unlink()
+    assert viewer.view(GAME, [Moment(300)]).shots[0].reused is False
+
+
+def test_moments_with_the_same_file_are_rendered_once(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    shots = viewer.view(GAME, [Moment(300, note="a"), Moment(300, note="b"), Moment(60, (10, 20)), Moment(60, (10.3, 19.8))]).shots
+    [request] = render.requests
+    assert [m["loop"] for m in request["moments"]] == [6720, 1344]
+    assert [s.moment for s in shots] == [
+        Moment(300, (40.0, 50.0), "a"), Moment(300, (40.0, 50.0), "b"),  # where the engine put the camera
+        Moment(60, (10, 20)), Moment(60, (10, 20)),  # where it was rendered
+    ]  # fmt: skip
+
+
+def test_a_run_that_fails_is_reported_once_and_retried(tmp_path):
+    viewer = engine_viewer(tmp_path, FakeRender(stop_after=1))
+    with pytest.raises(CaptureError, match="couldn't process"):
+        viewer.view(GAME, [Moment(60), Moment(120)])
+    assert not pointer(tmp_path, "02m00s_army").exists()  # nothing published for the shot it didn't finish
+    viewer._capturer._run = FakeRender()
+    assert viewer.view(GAME, [Moment(60), Moment(120)]).status == "ready"
+
+
+def test_a_failed_run_is_reported_to_the_tool_that_needs_it(tmp_path):
+    later = Later()
+    viewer = engine_viewer(tmp_path, FakeRender(), EngineJobs(spawn=later))
+    assert viewer.record(GAME).status == "processing"
+    later.finish()
+    viewer._capturer._run = FakeRender(stop_after=0)
+    assert viewer.view(GAME, [Moment(60)]).status == "processing"
+    later.finish()  # fails, and nobody has polled yet
+    assert viewer.record(GAME).status == "ready"  # recorded: the screenshots' failure isn't its own
+    viewer._capturer._run = FakeRender()
+    assert viewer.view(GAME, [Moment(300)]).status == "processing"  # other shots: not its failure either
+    later.finish()
+    with pytest.raises(CaptureError):
+        viewer.view(GAME, [Moment(60)])
+
+
+def test_two_failed_screenshot_runs_are_each_reported(tmp_path):
+    later = Later()
+    viewer = engine_viewer(tmp_path, FakeRender(stop_after=0), EngineJobs(spawn=later))
+    for seconds in (60, 300):
+        assert viewer.view(GAME, [Moment(seconds)]).status == "processing"
+        later.finish()  # fails, nobody has polled yet
+    for seconds in (60, 300):
+        with pytest.raises(CaptureError):
+            viewer.view(GAME, [Moment(seconds)])
+
+
+def test_a_call_for_other_shots_of_a_running_game_waits_its_turn(tmp_path):
+    later = Later()
+    viewer = engine_viewer(tmp_path, FakeRender(), EngineJobs(spawn=later))
+    assert viewer.view(GAME, [Moment(60)]).status == "processing"
+    other = viewer.view(GAME, [Moment(300)])
+    assert (other.status, other.busy_with) == ("busy", "screenshots of game.SC2Replay")
+    assert viewer.view(GAME, [Moment(60)]).status == "processing"
+
+
+def test_a_shot_whose_pointer_cant_be_saved_is_still_returned(tmp_path, monkeypatch):
+    real = os.replace
+
+    def locked(src, dst):
+        if Path(dst).parent.parent.name == "shots":  # a shot's pointer (not the recording's manifest)
+            raise PermissionError("in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(engine_viewer_module.os, "replace", locked)
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    [shot] = viewer.view(GAME, [Moment(300)]).shots
+    assert shot.screenshot.is_file() and not pointer(tmp_path).exists()
+
+
+def test_returned_files_survive_trimming(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    [old] = viewer.view(GAME, [Moment(300)]).shots
+    past = time.time() - 3 * 3600
+    for f in (tmp_path / "cache" / "shots").rglob("*"):
+        os.utime(f, (past, past))
+    viewer._max_cache_bytes = 1
+    [again] = viewer.view(GAME, [Moment(300)]).shots
+    assert again.reused and all(f.is_file() for f in again.files())
+    assert pointer(tmp_path).is_file()  # kept with its files, so the shot is still found
+    viewer.view(GAME, [Moment(300)])
+    assert len(render.requests) == 1
+
+
+# --- in the background ---
+
+
+class Later:
+    """Runs a job when told to."""
+
+    def __init__(self):
+        self.work = []
+
+    def __call__(self, work):
+        self.work.append(work)
+
+    def finish(self):
+        while self.work:
+            self.work.pop(0)()
+
+
+def test_a_long_run_is_polled_until_ready(tmp_path):
+    later = Later()
+    viewer = engine_viewer(tmp_path, FakeRender(), EngineJobs(spawn=later))
+    first = viewer.view(GAME, [Moment(300)])
+    assert first.status == "processing" and first.ready_in_s > 0
+    assert viewer.view(GAME, [Moment(300)]).status == "processing"  # same job, not a second one
+    other = GAME.__class__(**{**GAME.__dict__, "replay_id": "ff" * 32, "path": Path("other.SC2Replay")})
+    busy = viewer.record(other)
+    assert (busy.status, busy.busy_with) == ("busy", "screenshots of game.SC2Replay")
+    recording = viewer.record(GAME)  # the same game, but other work: it waits too
+    assert (recording.status, recording.busy_with) == ("busy", "screenshots of game.SC2Replay")
+    later.finish()
+    [shot] = viewer.view(GAME, [Moment(300)]).shots
+    assert shot.reused is False  # rendered for this request
+
+
+def test_a_running_job_survives_rebuilt_tools(tmp_path):
+    later, jobs = Later(), EngineJobs(spawn=Later())
+    jobs = EngineJobs(spawn=later)
+    render = FakeRender()
+    engine_viewer(tmp_path, render, jobs).view(GAME, [Moment(300)])
+    rebuilt = engine_viewer(tmp_path, render, jobs)  # e.g. after a settings change
+    assert rebuilt.view(GAME, [Moment(300)]).status == "processing"
+    later.finish()
+    assert len(render.requests) == 1 and rebuilt.view(GAME, [Moment(300)]).status == "ready"
+
+
+def test_a_game_being_recorded_elsewhere_isnt_recorded_twice(tmp_path):
+    render = FakeRender()
+    viewer = engine_viewer(tmp_path, render)
+    with file_lock(viewer.recordings.writer_lock(REPLAY_ID)):  # another server's engine
+        result = viewer.record(GAME)
+        assert (result.status, result.elsewhere) == ("processing", True)
+    assert render.requests == []
+    assert viewer.record(GAME).status == "ready"  # the lock was released without a recording: record here
+
+
+def test_progress_comes_from_the_engine_log(tmp_path):
+    from sc_analyzer.capture.jobs import Job
+
+    log = tmp_path / "run.log"
+    job = Job(REPLAY_ID, "game.SC2Replay", log, 36000, record=True, moment_loops=(), started=0.0)
+    log.write_text('{"stage": "replay_started", "recording": true}\n{"stage": "progress", "loop": 0, "s": 0.0}\n'
+                   '{"stage": "progress", "loop": 6000, "s": 60.0}\n')
+    progress = EngineJobs().progress(job, now=90.0)
+    assert progress.loop == 6000
+    assert progress.ready_in_s == 300  # 30000 loops left at 100 loops a second
+
+
+# --- the tool ---
+
+
+def test_process_replay_on_windows(tmp_path):
+    render = FakeRender()
+    tools = ReplayTools(FakeReplayCache(), viewer=engine_viewer(tmp_path, render))
+    specs = {s.name: s for s in tools.specs()}
+    assert {"process_replay", "view_replay", "get_unit_paths"} <= set(specs)
+    assert not {"replay_viewer_status", "close_replay", "capture_replay"} & set(specs)
+    assert set(specs["process_replay"].input_schema["properties"]) == {"path", "me"}
+    result = specs["process_replay"].fn({"path": "game.SC2Replay"})
+    assert (result["status"], result["recorded"], result["game_length"]) == ("ready", True, "8:01")
+    assert result["players"][0] == {"name": "SpeCial", "you": False, "race": "Terran", "id": 1}
+    assert tools.get_unit_positions({"path": "game.SC2Replay", "time": "5:00"})["source"] == "recording"
+
+
+def test_view_replay_on_windows(tmp_path):
+    render = FakeRender()
+    tools = ReplayTools(FakeReplayCache(), viewer=engine_viewer(tmp_path, render))
+    view = next(s for s in tools.specs() if s.name == "view_replay")
+    assert view.description.startswith("Screenshots of moments") and "process_replay" in view.description
+    assert "wide" in view.input_schema["properties"]["moments"]["items"]["properties"]
+    result = view.fn({"path": "game.SC2Replay", "moments": [{"time": "5:00"}, {"time": "6:00", "wide": True}]})
+    assert result["positions"] == "exact" and "recorded" not in result
+    assert result["players"][0] == {"name": "SpeCial", "you": False, "race": "Terran", "id": 1}  # no color: the images don't use it
+    moment = result["moments"][0]
+    assert moment["units_file"].endswith("_units.jsonl")
+    terran = moment["players"][0]
+    assert terran["army_groups"][0] == {"units": {"Marine": 2}, "center": [108, 50], "spread": 0.5}
+    assert {"units": {"Marine": 1, "Medivac": 1}, "center": [60, 60], "spread": 0.0} in terran["army_groups"]  # cargo at its carrier
+    assert render.requests[-1]["moments"][-1]["distance"] == 60.0
+
+
+def test_only_1v1_games_are_processed(tmp_path):
+    from dataclasses import replace
+
+    class TeamGame:
+        def get(self, path):
+            return replace(REPLAY, game_type="2v2")
+
+    tools = ReplayTools(TeamGame(), viewer=engine_viewer(tmp_path, FakeRender()))
+    with pytest.raises(ValueError, match="Only 1v1"):
+        tools.process_replay({"path": "game.SC2Replay"})
+
+
+# --- dependencies ---
 
 
 @dataclass
@@ -172,6 +503,7 @@ def test_missing_dependencies_are_downloaded_into_the_cache_layout(tmp_path):
     assert (tmp_path / missing.hash[:2] / missing.hash[2:4] / f"{missing.hash}.s2ma").read_bytes() == b"map"
     assert lines[0] == f"cached s2ma {cached.hash}"
     assert lines[1].startswith(f"downloaded s2ma {missing.hash} (3 bytes)")
+    assert list(tmp_path.rglob("*.tmp")) == []
 
 
 def test_a_download_that_does_not_match_its_hash_is_rejected(tmp_path):
@@ -181,137 +513,17 @@ def test_a_download_that_does_not_match_its_hash_is_rejected(tmp_path):
     assert list(tmp_path.rglob("*.s2ma")) == []
 
 
-def test_the_engine_scripts_need_nothing_from_this_project():
-    for script in (ENGINE, RENDER):
-        assert "sc_analyzer" not in script.read_text().split('"""', 2)[2]  # they run in their own environment
+def test_two_fetches_of_one_file_dont_trip_over_each_other(tmp_path, monkeypatch):
+    handle = handle_for(b"map")
+    final = tmp_path / handle.hash[:2] / handle.hash[2:4] / f"{handle.hash}.s2ma"
 
+    def download(url):
+        # The other server finishes its download of the same file meanwhile, and holds it open.
+        final.parent.mkdir(parents=True, exist_ok=True)
+        final.write_bytes(b"map")
+        monkeypatch.setattr(Path, "replace", lambda self, target: (_ for _ in ()).throw(PermissionError("in use")))
+        return b"map"
 
-class FakeRender:
-    """Stands in for `uv run ... render.py`: saves each requested moment, auto-centering on (40, 50)."""
-
-    def __init__(self, stop_after=None):
-        self.requests, self.stop_after = [], stop_after
-
-    def __call__(self, command, log, env, timeout):
-        assert command[-3] == str(RENDER)
-        request = json.loads(Path(command[-1]).read_text())
-        self.requests.append(request)
-        with log.open("a") as out:
-            for i, moment in enumerate(request[: self.stop_after]):
-                Path(moment["screenshot"]).write_bytes(b"png")
-                Path(moment["minimap"]).write_bytes(b"png")
-                shot = {"stage": "shot", "index": i, "loop": moment["loop"] + 1, "center": moment["center"] or [40.0, 50.0], "group": 12}
-                out.write(json.dumps(shot) + "\n")
-        return self.stop_after is None
-
-
-def engine_viewer(tmp_path, render):
-    return EngineReplayViewer(capturer(tmp_path, render, 98745), tmp_path / "shots")
-
-
-GAME = ReplayToView(Path("game.SC2Replay"), REPLAY_ID, 480, None, 98745)
-
-
-def test_moments_are_rendered_in_one_engine_run(tmp_path):
-    render = FakeRender()
-    result = engine_viewer(tmp_path, render).view(GAME, [Moment(400, (80, 30), "fight"), Moment(300)])
-
-    [request] = render.requests
-    folder = tmp_path / "shots" / REPLAY_ID[:16]
-    assert request == [
-        {"loop": 8960, "center": [80, 30], "distance": 45.0, "screenshot": str(folder / "06m40s_80_30.png"), "minimap": str(folder / "06m40s_80_30_minimap.png")},
-        {"loop": 6720, "center": None, "distance": 45.0, "screenshot": str(folder / "05m00s_army.png"), "minimap": str(folder / "05m00s_army_minimap.png")},
-    ]  # fmt: skip
-    fight, army = result.shots
-    assert (fight.moment, fight.shown_seconds, fight.reused) == (Moment(400, (80, 30), "fight"), 400, False)
-    assert army.moment.center == (40.0, 50.0)  # where the engine put the camera
-    assert result.status == "ready"
-
-
-def test_rendered_moments_are_reused_and_only_new_ones_rendered(tmp_path):
-    render = FakeRender()
-    viewer = engine_viewer(tmp_path, render)
-    viewer.view(GAME, [Moment(300)])
-    again = viewer.view(GAME, [Moment(300, note="again"), Moment(60, (10, 20))])
-
-    assert [m["loop"] for m in render.requests[1]] == [1344]
-    reused, new = again.shots
-    assert (reused.reused, reused.moment) == (True, Moment(300, (40.0, 50.0), "again"))
-    assert new.reused is False
-
-
-def test_wide_moments_are_rendered_farther_out_and_saved_apart(tmp_path):
-    render = FakeRender()
-    viewer = engine_viewer(tmp_path, render)
-    viewer.view(GAME, [Moment(300, (80, 30))])
-    result = viewer.view(GAME, [Moment(300, (80, 30), wide=True), Moment(300, (80, 30))])
-
-    [wide] = render.requests[1]  # the close-up was reused
-    assert (wide["distance"], Path(wide["screenshot"]).name) == (60.0, "05m00s_80_30_wide.png")
-    assert [(s.moment.wide, s.reused) for s in result.shots] == [(True, False), (False, True)]
-
-
-def test_shots_taken_with_another_camera_distance_are_rendered_again(tmp_path):
-    render = FakeRender()
-    viewer = engine_viewer(tmp_path, render)
-    [shot] = viewer.view(GAME, [Moment(300)]).shots
-    meta = json.loads(sidecar(shot.screenshot).read_text())
-    sidecar(shot.screenshot).write_text(json.dumps(meta | {"distance": 0}))
-
-    assert viewer.view(GAME, [Moment(300)]).shots[0].reused is False
-    assert len(render.requests) == 2
-
-
-def test_a_render_that_stops_early_fails_with_its_log(tmp_path):
-    with pytest.raises(CaptureError, match="couldn't render"):
-        engine_viewer(tmp_path, FakeRender(stop_after=1)).view(GAME, [Moment(60), Moment(120)])
-
-
-def test_view_replay_through_the_engine(tmp_path):
-    render = FakeRender()
-    tools = ReplayTools(OneReplayCache(), viewer=engine_viewer(tmp_path, render))
-    specs = {s.name: s for s in tools.specs()}
-    assert "replay_viewer_status" not in specs and "close_replay" not in specs  # nothing stays open
-    assert "biggest group of army units" in specs["view_replay"].description
-    result = specs["view_replay"].fn({"path": str(tmp_path / "game.SC2Replay"), "moments": [{"time": "5:00"}]})
-    [moment] = result["moments"]
-    assert (moment["time"], moment["center"]) == ("5:00", [40.0, 50.0])
-    assert result["players"] == [{"name": "SpeCial", "you": False, "race": "Terran"}]  # no color: the images don't use it
-    assert "wide" in specs["view_replay"].input_schema["properties"]["moments"]["items"]["properties"]
-    result = specs["view_replay"].fn({"path": str(tmp_path / "game.SC2Replay"), "moments": [{"time": "5:00", "wide": True}]})
-    assert result["moments"][0]["wide"] is True
-    assert render.requests[-1][0]["distance"] == 60.0
-
-
-def test_the_rendered_loop_is_kept_and_reused(tmp_path):
-    render = FakeRender()
-    viewer = engine_viewer(tmp_path, render)
-    [shot] = viewer.view(GAME, [Moment(300)]).shots
-    assert shot.shown_loop == 6721  # FakeRender shows the loop after the one asked for
-    assert json.loads(sidecar(shot.screenshot).read_text())["shown_loop"] == 6721
-    [again] = viewer.view(GAME, [Moment(300)]).shots
-    assert again.reused and again.shown_loop == 6721
-
-
-def test_shots_saved_without_their_loop_are_still_reused(tmp_path):
-    viewer = engine_viewer(tmp_path, FakeRender())
-    [shot] = viewer.view(GAME, [Moment(300)]).shots
-    meta = json.loads(sidecar(shot.screenshot).read_text())
-    del meta["shown_loop"]
-    sidecar(shot.screenshot).write_text(json.dumps(meta))
-    [again] = viewer.view(GAME, [Moment(300)]).shots
-    assert again.reused and (again.shown_seconds, again.shown_loop) == (300, None)
-
-
-def test_moments_with_the_same_file_are_rendered_once(tmp_path):
-    render = FakeRender()
-    viewer = engine_viewer(tmp_path, render)
-    shots = viewer.view(GAME, [Moment(300, note="a"), Moment(300, note="b"), Moment(60, (10, 20)), Moment(60, (10.3, 19.8))]).shots
-    [request] = render.requests
-    assert [m["loop"] for m in request] == [6720, 1344]
-    assert [s.moment for s in shots] == [
-        Moment(300, (40.0, 50.0), "a"), Moment(300, (40.0, 50.0), "b"),  # where the engine put the camera
-        Moment(60, (10, 20)), Moment(60, (10, 20)),  # where it was rendered
-    ]  # fmt: skip
-    [again] = viewer.view(GAME, [Moment(60, (10.3, 19.8))]).shots
-    assert again.reused and again.moment.center == (10, 20)
+    lines = deps.fetch_dependencies([handle], cache=tmp_path, download=download)
+    assert lines[0].startswith("downloaded") and final.read_bytes() == b"map"
+    assert list(tmp_path.rglob("*.tmp")) == []

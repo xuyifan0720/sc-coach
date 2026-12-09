@@ -7,7 +7,7 @@ A replay doesn't store the game; it stores player inputs, and the engine replays
 - Morphs, structure placement and upgrades.
 - Per-player stats about every 7 s.
 
-Units that dealt or took damage get a position about every 10.7 s. Idle or moving units don't, and HP, energy and vision aren't recorded at all. Everything on this page is built from those events, without running StarCraft II. (For exact unit states, see [`capture_replay`](starcraft.md#recording-unit-states-windows).)
+Units that dealt or took damage get a position about every 10.7 s. Idle or moving units don't, and HP, energy and vision aren't recorded at all. Everything on this page is built from those events, without running StarCraft II. (On Windows, `process_replay` records exact unit states instead; see [Recording and rendering replays](starcraft.md#recording-and-rendering-replays-windows).)
 
 The code is in `src/sc_analyzer/analysis/`.
 

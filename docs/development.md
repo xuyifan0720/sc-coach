@@ -27,7 +27,8 @@ src/sc_analyzer/
   bootstrap.py wires the replay cache, profile, and tools into the MCP server
   mcp_server.py serves the tools to Codex and Claude Code over MCP (stdio)
   viewer/      drives StarCraft II on macOS for view_replay (screenshots of moments)
-  capture/     capture_replay and view_replay on Windows: re-simulate a replay through the SC2 API (engine scripts run in their own Python 3.12 environment)
+  capture/     process_replay and view_replay on Windows: record, and render, a replay through the SC2 API (engine scripts run in their own Python 3.12 environment)
+  recording/   reading those recordings back: every unit's state at any loop
 codex-plugin/  Codex plugin manifest, MCP launcher, and coaching skill
 scripts/       development commands and the Codex plugin packager
 tests/         unit and packaged-plugin tests

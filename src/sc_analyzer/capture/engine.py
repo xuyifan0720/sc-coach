@@ -1,40 +1,34 @@
-"""Re-simulate one replay through the SC2 API and write every unit's state every 112 loops (5 s).
+"""Start a replay's own StarCraft II engine through the SC2 API (render.py's shared part).
 
-Usage: engine.py <replay> <output.jsonl>, with SC2PATH set to the StarCraft II folder. On Linux,
-set SC2_WINE to the wine binary to run the Windows game under Wine.
+`open_replay` starts Versions\\Base<build> for the replay's build (SC2PATH is the StarCraft II
+folder; on Linux, set SC2_WINE to the wine binary to run the Windows game under Wine) and plays
+the replay in it with fog off. Replays are watched as an observer (OBSERVER), so every unit of
+both players is reported, cloaked and burrowed ones included. Unit ids are API tags:
+(1 << 32) | sc2reader's unit_id, so `tag & 0xFFFFFFFF` joins them with tracker events.
 
 Runs in its own Python 3.12 environment with PySC2 (requirements.txt), so it imports nothing
-from sc_analyzer. The output's first line describes the capture, including `unit_types`
-(type id -> name, from this build's game data). Each further line is one moment:
-{"loop", "units": [{"id", "owner", "type", "position": [x, y, z], "hp", "shield", "energy",
-"build_progress", "cloaked", "burrowed"}]}. The replay is watched as an observer, so every unit
-is reported, cloaked and burrowed ones included. Unit ids are API tags: (1 << 32) | sc2reader's
-unit_id, so `id & 0xFFFFFFFF` joins them with tracker events.
+from sc_analyzer.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import io
 import json
 import os
-from pathlib import Path
-import sys
-from time import perf_counter
+import threading
 
 from absl import flags
 import mpyq
 from pysc2 import run_configs
-from pysc2.lib import protocol, sc_process
+from pysc2.lib import sc_process
 from pysc2.run_configs import lib as run_configs_lib
 from pysc2.run_configs import platforms
-from s2clientprotocol import raw_pb2 as raw_pb
 from s2clientprotocol import sc2api_pb2 as sc_pb
 
-STEP_LOOPS = 112
 # Watching as player 1, even with fog off, the API leaves out player 2's cloaked units that
 # player 1 can't see (and, without show_cloaked, which ones varies between runs). As an
 # observer, every unit is visible, and cloaked ones are CloakedAllied.
 OBSERVER = 0
-CLOAKED = {raw_pb.Cloaked, raw_pb.CloakedDetected, raw_pb.CloakedAllied}
+WINDOW_CHECK_SECONDS = 2
 
 
 def replay_version(replay_data):
@@ -82,15 +76,62 @@ class Wine(platforms.LocalBase):
         return WineProcess(self, exec_path=exec_path, version=self.version, window_size=window_size, **kwargs)
 
 
+def _minimize_engine_window(pid):
+    """Ask Windows to minimize the replay engine's visible windows without taking focus."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    requested = False
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        nonlocal requested
+        window = wintypes.HWND(hwnd)  # keep the full handle on 64-bit Windows
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(window) and not user32.IsIconic(window):
+            if user32.ShowWindowAsync(window, 7):  # SW_SHOWMINNOACTIVE
+                requested = True
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return requested
+
+
 @contextmanager
-def open_replay(replay_path, options, want_rgb=False, observed_player_id=1, **start_args):
-    """Start the replay's own engine and play the replay in it, fog off. Yields (controller, info, ping)."""
+def _keep_engine_minimized(process):
+    """Recheck the current windows, including ones SC2 restores or recreates."""
+    stopped = threading.Event()
+
+    def watch():
+        while not stopped.wait(WINDOW_CHECK_SECONDS):
+            pid = process.pid  # PySC2 returns None after its child exits
+            if pid is None:
+                return
+            if _minimize_engine_window(pid):
+                print(json.dumps({"stage": "recording_window", "minimize_requested": True}), flush=True)
+
+    requested = _minimize_engine_window(process.pid)
+    print(json.dumps({"stage": "recording_window", "minimize_requested": requested}), flush=True)
+    watcher = threading.Thread(target=watch, name="SC2 recording window", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        watcher.join()
+
+
+@contextmanager
+def open_replay(raw, options, want_rgb=False, observed_player_id=OBSERVER, *, minimize=False, **start_args):
+    """Start the replay's own engine and play the replay (its bytes) in it, fog off.
+    Yields (controller, info, ping)."""
     if not flags.FLAGS.is_parsed():
         flags.FLAGS(["sc2_worker"])  # PySC2 reads absl flags
-    version = replay_version(replay_path.read_bytes())
+    version = replay_version(raw)
     config = Wine() if os.environ.get("SC2_WINE") else run_configs.get(version="latest")
     config.version = version  # starts Versions\Base<build>: the replay's own engine
-    raw = config.replay_data(str(replay_path))
     start = sc_pb.RequestStartReplay(
         replay_data=raw,
         options=options,
@@ -102,7 +143,8 @@ def open_replay(replay_path, options, want_rgb=False, observed_player_id=1, **st
                       "data_version": version.data_version, "input_bytes": len(raw)}), flush=True)
     # Each API request's limit. SC2_TIMEOUT raises it where the game loads slowly.
     timeout = int(os.environ.get("SC2_TIMEOUT", 60))
-    with config.start(want_rgb=want_rgb, timeout_seconds=timeout, verbose=True, **start_args) as controller:
+    process = config.start(want_rgb=want_rgb, timeout_seconds=timeout, verbose=True, **start_args)
+    with process as controller:
         ping = controller.ping()
         print(json.dumps({"stage": "engine_ready", "base_build": ping.base_build,
                           "game_version": ping.game_version}), flush=True)
@@ -117,69 +159,7 @@ def open_replay(replay_path, options, want_rgb=False, observed_player_id=1, **st
             except (OSError, ValueError):
                 pass
         controller.start_replay(start)
-        yield controller, info, ping
-
-
-def capture(replay_path, output_path):
-    """Write the replay's unit states to output_path as JSON lines, printing progress."""
-    started_at = perf_counter()
-    options = sc_pb.InterfaceOptions(raw=True, score=True, show_cloaked=True, show_burrowed_shadows=True)
-    with open_replay(replay_path, options, observed_player_id=OBSERVER) as (controller, info, ping):
-        print(json.dumps({"stage": "replay_started", "interval_loops": STEP_LOOPS}), flush=True)
-        unit_types = {unit.unit_id: unit.name for unit in controller.data_raw().units if unit.name}
-
-        temp = output_path.with_suffix(".partial")
-        samples = 0
-        last_loop = -1
-        owners = set()
-        peak_units = 0
-        tracked_positions = {}
-        moved = False
-        elapsed_limit = info.game_duration_loops + 2 * STEP_LOOPS
-        with temp.open("w", encoding="utf-8", newline="\n") as output:
-            output.write(json.dumps({"map": info.map_name, "engine_build": ping.base_build,
-                                     "replay_loops": info.game_duration_loops, "step_loops": STEP_LOOPS,
-                                     "observed_player_id": OBSERVER, "fog_disabled": True,
-                                     "unit_types": unit_types}) + "\n")
-            while True:
-                response = controller.observe()
-                observation = response.observation
-                loop = observation.game_loop
-                units = []
-                for unit in observation.raw_data.units:
-                    if unit.owner not in (1, 2):
-                        continue
-                    owners.add(unit.owner)
-                    position = (unit.pos.x, unit.pos.y, unit.pos.z)
-                    previous = tracked_positions.get(unit.tag)
-                    if previous is not None and position != previous:
-                        moved = True
-                    tracked_positions[unit.tag] = position
-                    units.append({"id": str(unit.tag), "owner": unit.owner, "type": unit.unit_type,
-                                  "position": position, "hp": unit.health, "shield": unit.shield,
-                                  "energy": unit.energy, "build_progress": unit.build_progress,
-                                  "cloaked": unit.cloak in CLOAKED, "burrowed": unit.is_burrowed})
-                output.write(json.dumps({"loop": loop, "units": units}, separators=(",", ":")) + "\n")
-                samples += 1
-                peak_units = max(peak_units, len(units))
-                if response.player_result or controller.status == protocol.Status.ended:
-                    last_loop = loop
-                    break
-                if loop <= last_loop or loop > elapsed_limit:
-                    raise RuntimeError(f"Replay loop failed validation at {loop} after {last_loop}")
-                last_loop = loop
-                controller.step(STEP_LOOPS)
-
-        if not moved or owners != {1, 2} or last_loop < info.game_duration_loops - 2 * STEP_LOOPS:
-            raise RuntimeError(f"Replay capture incomplete: moved={moved}, owners={sorted(owners)}, last_loop={last_loop}")
-        temp.replace(output_path)
-        print(json.dumps({"stage": "replay_complete", "map": info.map_name,
-                          "game_version": ping.game_version, "engine_build": ping.base_build,
-                          "last_game_loop": last_loop, "sample_count": samples, "peak_units": peak_units,
-                          "players_observed": sorted(owners), "unit_movement_observed": moved,
-                          "wall_seconds": round(perf_counter() - started_at, 2),
-                          "output_bytes": output_path.stat().st_size, "output": str(output_path)}), flush=True)
-
-
-if __name__ == "__main__":
-    capture(Path(sys.argv[1]), Path(sys.argv[2]))
+        # SC2 can restore its window during startup and while the replay is running.
+        guard_window = minimize and os.name == "nt" and not flags.FLAGS.sc2_port
+        with _keep_engine_minimized(process) if guard_window else nullcontext():
+            yield controller, info, ping

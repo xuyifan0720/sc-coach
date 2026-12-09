@@ -2,10 +2,12 @@
 # requires-python = ">=3.12"
 # dependencies = ["platformdirs==4.14.5"]
 # ///
-"""PreToolUse hook: let Claude open view_replay's screenshots without a permission prompt.
+"""PreToolUse hook: let Claude open the files view_replay and process_replay save, without a
+permission prompt.
 
-Plugins can't add permission rules, so this approves Read calls for .png files inside
-the screenshot folder and stays silent on everything else (the usual prompt applies).
+Plugins can't add permission rules, so this approves Read calls for screenshots (.png) and unit
+files (.jsonl) inside the screenshot and recording folders, and stays silent on everything else
+(the usual prompt applies).
 Runs through uv without needing the MCP server's environment to exist first.
 """
 
@@ -15,16 +17,18 @@ from pathlib import Path
 
 from platformdirs import user_cache_path
 
-SHOTS_DIR = user_cache_path("sc_analyzer", appauthor=False) / "shots"
+CACHE_DIR = user_cache_path("sc_analyzer", appauthor=False)
+FOLDERS = (CACHE_DIR / "shots", CACHE_DIR / "recordings")
+SUFFIXES = {".png", ".jsonl"}
 
 
 def allowed(path: str) -> bool:
     try:
         real = Path(path).expanduser().resolve()
-        root = SHOTS_DIR.resolve()
+        roots = [folder.resolve() for folder in FOLDERS]
     except (OSError, RuntimeError, ValueError):
         return False
-    return real.suffix.lower() == ".png" and real.is_relative_to(root)
+    return real.suffix.lower() in SUFFIXES and any(real.is_relative_to(root) for root in roots)
 
 
 def main() -> None:
@@ -34,7 +38,7 @@ def main() -> None:
         decision = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "allow",
-            "permissionDecisionReason": "A screenshot saved by view_replay",
+            "permissionDecisionReason": "A file saved by view_replay or process_replay",
         }
         print(json.dumps({"hookSpecificOutput": decision}))
 

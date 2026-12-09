@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import bisect
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TypeVar
 
 from sc_analyzer.replay.gametime import LOOPS_PER_SECOND
 from sc_analyzer.replay.model import ParsedReplay, PositionEvidence, UnitRecord
@@ -22,6 +23,8 @@ from sc_analyzer.replay.unit_stats import (
     FLYING_STRUCTURES,
     TOP_SPEED,
 )
+
+T = TypeVar("T")
 
 # How much of its top speed a unit is assumed to cover per second between pieces
 # of evidence. 1.0 = always moving at full speed (a safe upper bound).
@@ -132,24 +135,31 @@ def estimate_player_units(
 
 
 def group_estimates(estimates: Sequence[PositionEstimate], max_size: float = 8.0) -> list[list[PositionEstimate]]:
-    """Group nearby estimates. Every two members of a group are at most `max_size` apart.
+    """Group nearby estimates (see group_points). Callers should only group estimates of
+    similar confidence."""
+    return group_points(estimates, max_size, key=lambda e: e.unit.unit_id)
 
-    Greedy and deterministic: repeatedly take the estimate with the most others
-    within max_size/2 as a seed, and form a group of everything within max_size/2
-    of it. Callers should only group estimates of similar confidence.
+
+def group_points(items: Sequence[T], max_size: float = 8.0, *, key: Callable[[T], object]) -> list[list[T]]:
+    """Group nearby items (anything with `x` and `y`). Every two members of a group are at most
+    `max_size` apart.
+
+    Greedy and deterministic: repeatedly take the item with the most others within max_size/2
+    as a seed, and form a group of everything within max_size/2 of it. `key` breaks ties
+    between items at the same place.
     """
     reach = max_size / 2
-    items = sorted(estimates, key=lambda e: (e.x, e.y, e.unit.unit_id))
+    ordered = sorted(items, key=lambda e: (e.x, e.y, key(e)))
     neighbors = [
-        {j for j, b in enumerate(items) if math.dist((a.x, a.y), (b.x, b.y)) <= reach}
-        for a in items
+        {j for j, b in enumerate(ordered) if math.dist((a.x, a.y), (b.x, b.y)) <= reach}
+        for a in ordered
     ]
-    remaining = set(range(len(items)))
-    groups: list[list[PositionEstimate]] = []
+    remaining = set(range(len(ordered)))
+    groups: list[list[T]] = []
     while remaining:
         # Most neighbors still ungrouped; ties go to the lowest index (stable).
         seed = max(sorted(remaining), key=lambda i: len(neighbors[i] & remaining))
         members = sorted(neighbors[seed] & remaining)
-        groups.append([items[i] for i in members])
+        groups.append([ordered[i] for i in members])
         remaining -= set(members)
     return groups

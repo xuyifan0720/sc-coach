@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
 
+from sc_analyzer.analysis import exact
 from sc_analyzer.analysis.build_order import BuildOrder, build_order
 from sc_analyzer.analysis.engagements import Engagement, find_engagements
 from sc_analyzer.analysis.harassment import HarassEvent, find_harassment
@@ -22,9 +23,10 @@ from sc_analyzer.analysis.positions import (
     group_estimates,
 )
 from sc_analyzer.analysis.snapshot import GameSnapshot, PlayerSnapshot, take_snapshot
-from sc_analyzer.capture import EngineReplayViewer, ReplayCapturer
+from sc_analyzer.capture import EngineReplayViewer
 from sc_analyzer.index import Indexer
 from sc_analyzer.profile import PlayerProfile, matches_player, split_clan
+from sc_analyzer.recording import RecordingDamaged
 from sc_analyzer.replay.cache import ReplayCache
 from sc_analyzer.replay.gametime import (
     LOOPS_PER_SECOND,
@@ -54,7 +56,7 @@ _TIME_PROPERTY = {
 }
 MAX_LIST = 50
 BUILD_ORDER_DEFAULT_SPAN = seconds_to_loop(10 * 60)
-# view_replay drops per-type counts above this, keeping totals (Claude Code warns above ~10k tokens).
+# view_replay shortens its answer above this (Claude Code warns above ~10k tokens).
 COUNTS_BUDGET_BYTES = 30_000
 _BREAKDOWNS = ("army", "support_units", "structures", "structures_in_progress")
 
@@ -80,6 +82,47 @@ _ME_PROPERTY = {
 }
 
 
+_WATCH_FIRST = (
+    "Use the data tools first to find every moment worth seeing (fights from get_engagements, "
+    "harassment, timings) and their map positions, then ask for all of them in ONE call.\n"
+)
+_COUNTS_TEXT = (
+    "Each moment also gives every player's units and structures in the whole game (not just on "
+    "screen) at the time shown, from the replay data: trust these for counts and unit types, since "
+    "small units in screenshots are easy to misread. Units still training aren't in them; "
+    "structures under construction are. Workers and supply are from the game's stats sample at "
+    "`stats_as_of`. For more (bank, income, upgrades, losses), call get_game_snapshot with the "
+    "moment's `counts_at`. A big answer is shortened (its `note` says how): breakdowns first, "
+    "then the last moments' `players`, which get_game_snapshot at `counts_at` gives again.\n"
+)
+
+
+def _moments_property(uncentered: str, wide: bool) -> JsonDict:
+    properties: JsonDict = {
+        "time": {"type": "string", "description": "Game time, m:ss"},
+        "center": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": f"Map position [x, y] for the camera, e.g. a fight's center; {uncentered}",
+        },
+        "note": {"type": "string", "description": "Why you're looking; echoed back with the images"},
+    }
+    if wide:
+        properties["wide"] = {
+            "type": "boolean",
+            "description": "Camera farther out: base layouts, flanks, armies spread over the map. "
+            "Ask for the same moment both ways to see the fight and its surroundings.",
+        }
+    return {
+        "type": "array",
+        "maxItems": MAX_MOMENTS,
+        "description": f"What to look at (up to {MAX_MOMENTS}); any order",
+        "items": {"type": "object", "properties": properties, "required": ["time"]},
+    }
+
+
 def _with_me(spec: ToolSpec) -> ToolSpec:
     """Every tool takes the same optional `me` argument."""
     schema = {**spec.input_schema, "properties": {**spec.input_schema["properties"], "me": _ME_PROPERTY}}
@@ -92,16 +135,18 @@ class ReplayTools:
         cache: ReplayCache,
         replay_dirs: list[Path] | None = None,
         profile: PlayerProfile | None = None,
-        viewer: ReplayViewer | EngineReplayViewer | None = None,  # adds view_replay (needs StarCraft II on this machine)
+        # ReplayViewer (macOS) adds view_replay; EngineReplayViewer (Windows) adds process_replay,
+        # get_unit_paths and its own view_replay, and exact positions in get_unit_positions once
+        # a game is recorded.
+        viewer: ReplayViewer | EngineReplayViewer | None = None,
         indexer: Indexer | None = None,  # adds query_replays
-        capturer: ReplayCapturer | None = None,  # adds capture_replay (needs StarCraft II on Windows)
         same_patches: Iterable[Iterable[str]] = (),  # patches compare_builds takes as one (see BuildPool)
     ) -> None:
         self._cache = cache
         self._replay_dirs = list(replay_dirs or [])
         self._profile = profile or PlayerProfile()
         self._viewer = viewer
-        self._capturer = capturer
+        self._recordings = viewer.recordings if isinstance(viewer, EngineReplayViewer) else None
         self._query = QueryTool(indexer) if indexer is not None else None
         self._compare = CompareTool(self._is_you, self._replay_dirs, indexer, same_patches)
         self._search = SearchTool(self._compare)
@@ -183,6 +228,13 @@ class ReplayTools:
                     "seen. `evidence_offset_s` is when the evidence was, relative to the "
                     "requested time (negative = before). Structures that never lifted off are "
                     "exact. Units still in production are not included."
+                    + (
+                        " Once process_replay has recorded the game, positions are exact instead "
+                        "(`source: recording`): the engine's own, at the recorded loop `as_of` "
+                        "(at most 0.7 s before the time asked for), with confidence 'exact'; "
+                        "detail 'units' adds each unit's id, hp, shield, energy and state."
+                        if self._recordings is not None else ""
+                    )
                 ),
                 input_schema={
                     "type": "object",
@@ -295,38 +347,9 @@ class ReplayTools:
             self._search.spec(),
         ) + ((self._query.spec(),) if self._query is not None else ()) + (
             self._viewer_specs() if isinstance(self._viewer, ReplayViewer)
-            else (self._view_replay_spec(),) if self._viewer is not None
+            else self._engine_specs() if isinstance(self._viewer, EngineReplayViewer)
             else ()
-        ) + ((self._capture_replay_spec(),) if self._capturer is not None else ())
-
-    def _capture_replay_spec(self) -> ToolSpec:
-        return ToolSpec(
-            name="capture_replay",
-            description=(
-                "Record every unit's exact state through a whole replay: StarCraft II "
-                "re-simulates the game and the state of each unit of both players is saved "
-                "every 5 s of game time (position, HP, shields, energy, build progress), with "
-                "fog of war off and cloaked and burrowed units included. Writes a JSON-lines file and returns its path and a summary; "
-                "read the file with your own tools rather than in full (about 1 MB per 8 "
-                "minutes). Its first line describes the capture, including `unit_types` (type "
-                "id -> name); each further line is one moment: {loop, units: [{id, owner, "
-                "type, position [x, y, z], hp, shield, energy, build_progress, cloaked, "
-                "burrowed}]}. Game loops: "
-                "22.4 per second. `id & 0xFFFFFFFF` is the unit id in replay tracker events.\n"
-                "Slow: a few minutes per game, during which StarCraft II runs in its own "
-                "window. Use the data tools first to pick the games worth it. Each replay is "
-                "captured once; asking again returns the saved file."
-            ),
-            input_schema={"type": "object", "properties": {"path": _PATH_PROPERTY}, "required": ["path"]},
-            fn=self.capture_replay,
         )
-
-    def capture_replay(self, args: JsonDict) -> JsonDict:
-        if self._capturer is None:
-            raise ValueError("Capturing replays needs StarCraft II on Windows")
-        path = Path(args["path"]).expanduser().resolve()
-        replay = self._cache.get(path)
-        return self._capturer.capture(path, replay.replay_id, replay.base_build)
 
     def _viewer_specs(self) -> tuple[ToolSpec, ...]:
         no_args = {"type": "object", "properties": {}, "required": []}
@@ -353,15 +376,56 @@ class ReplayTools:
             ),
         )
 
+    def _engine_view_spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="view_replay",
+            description=(
+                "Screenshots of moments of a replay, rendered by StarCraft II's own engine "
+                "(Windows), for showing the user and for what positions can't show (spells, creep, "
+                "formations). For where units were, use process_replay's recording instead "
+                "(get_unit_positions, get_unit_paths): record first, then pick the moments and "
+                "centers from exact data. Each moment saves the game view without the game's "
+                "interface, plus an enlarged minimap, and gives every unit of both players in its "
+                "exact frame: `army_groups` per player (where the army stood, biggest group first; "
+                "`totals` has the counts) and `units_file`, one JSON line per unit (id, owner, "
+                "type, x, y, hp, shield, energy, ...; cargo has `in`, its carrier's id). The camera "
+                "goes to `center` (without one, to the biggest group of army units); the view is "
+                "about 30 map units across, `wide` about 40. Fog of war is off; the images don't "
+                "use the players' colors from the replay (tell them apart with the units data). "
+                "Units still in production, and units inside a Nydus network, aren't reported.\n"
+                + _WATCH_FIRST + _COUNTS_TEXT +
+                "StarCraft II plays the game from the start to the latest new moment in a visible "
+                "window, in the background: up to a few minutes for moments late in a long game. "
+                "Until it's done the answer is status 'processing' with `ready_in_s`: call again "
+                "with the same moments then. Shots are saved and reused by later calls. Only 1v1 "
+                "games."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": _PATH_PROPERTY,
+                    "moments": _moments_property("omit to look at the biggest group of army units", wide=True),
+                },
+                "required": ["path", "moments"],
+            },
+            fn=self.view_replay,
+        )
+
     def _view_replay_spec(self) -> ToolSpec:
-        on_mac = isinstance(self._viewer, ReplayViewer)
-        if on_mac:
-            how = (
-                "Look at moments of a replay in StarCraft II itself: for each moment, SC2 jumps "
-                "there, pauses, puts the camera on `center`, and saves a screenshot plus an "
-                "enlarged minimap."
-            )
-            slow = (
+        return ToolSpec(
+            name="view_replay",
+            description=(
+                "Screenshots of moments of a replay, taken in StarCraft II itself (macOS). On macOS, "
+                "StarCraft II's engine can't be run as a program, so this tool can only drive the "
+                "running game and take screenshots: there are no exact unit positions and no "
+                "recording of the game. Unit positions in the replay data are estimates "
+                "(get_unit_positions); the minimap and screenshots show where units actually were, "
+                "so open them to judge positions. For each moment, SC2 jumps there, pauses, puts the "
+                "camera on `center`, and saves a screenshot plus an enlarged minimap. Returns file "
+                "paths: open them with your file-reading tool, minimaps first (cheap: where every "
+                "unit is), then screenshots of the moments you want to judge closely. The "
+                "screenshots are also what to show the user.\n"
+                + _WATCH_FIRST + _COUNTS_TEXT +
                 "The first call on a replay may return status 'fast-forwarding': SC2 plays "
                 "through the game once (about 7 s per game minute); call again with the same "
                 "moments after `ready_in_s`. After that, every moment is quick. Moments with a "
@@ -372,77 +436,61 @@ class ReplayTools:
                 "Mac's screen while it works; if it shows its login screen, the user has to log "
                 "in on the Mac. Never quit SC2 or control it any other way (e.g. computer use): "
                 "quitting logs the user out."
-            )
-            uncentered = "omit to leave the camera where it is"
-        else:
-            how = (
-                "Look at moments of a replay as StarCraft II renders them: for each moment, SC2 "
-                "plays the game to there, puts the camera on `center` (without one, on the "
-                "biggest group of army units) and saves the game view, without the game's "
-                "interface, plus an enlarged minimap. Fog of war is off. The view is about 30 "
-                "map units across, a little wider than the game's own camera; `wide` moments "
-                "show about 40 (a whole base, or a spread-out fight) with smaller units. The "
-                "images don't use the "
-                "players' colors from the replay: tell the players apart by race, unit types and "
-                "positions from the data tools. The response gives each moment's `center`."
-            )
-            slow = (
-                "Each call starts StarCraft II in its own window for a minute or a few: it plays "
-                "the replay from the start to the last moment you ask for, plus a few seconds "
-                "per moment. Moments are saved and reused by later calls."
-            )
-            uncentered = "omit to look at the biggest group of army units"
-        moment_properties: JsonDict = {
-            "time": {"type": "string", "description": "Game time, m:ss"},
-            "center": {
-                "type": "array",
-                "items": {"type": "number"},
-                "minItems": 2,
-                "maxItems": 2,
-                "description": f"Map position [x, y] for the camera, e.g. a fight's center; {uncentered}",
-            },
-            "note": {"type": "string", "description": "Why you're looking; echoed back with the images"},
-        }
-        if not on_mac:
-            moment_properties["wide"] = {
-                "type": "boolean",
-                "description": "Camera farther out: base layouts, flanks, armies spread over the map. "
-                "Ask for the same moment both ways to see the fight and its surroundings.",
-            }
-        return ToolSpec(
-            name="view_replay",
-            description=(
-                f"{how} Returns file paths: open them with your file-reading tool, "
-                "minimaps first (cheap: where every unit is), then screenshots of the moments "
-                "you want to judge closely.\n"
-                "Watching is slow; the data tools are cheap. Before calling, use them to find "
-                "every moment worth seeing (fights from get_engagements, harassment, timings) "
-                "and their map positions, then ask for all of them in ONE call. Use images for "
-                "what the data can't show: where armies stood, formations and flanks, spells "
-                "(e.g. storms), creep, what a fight looked like.\n"
-                "Each moment also gives every player's units and structures in the whole game "
-                "(not just on screen) at the time shown, from the replay data: trust these for "
-                "counts and unit types, since small units in screenshots are easy to misread. "
-                "Units still training aren't in them; structures under construction are. "
-                "Workers and supply are from the game's stats sample at `stats_as_of`. For more "
-                "(bank, income, upgrades, losses), call get_game_snapshot with the moment's "
-                "`counts_at`.\n"
-                f"{slow}"
             ),
             input_schema={
                 "type": "object",
-                "properties": {
-                    "path": _PATH_PROPERTY,
-                    "moments": {
-                        "type": "array",
-                        "maxItems": MAX_MOMENTS,
-                        "description": f"What to look at (up to {MAX_MOMENTS}); any order",
-                        "items": {"type": "object", "properties": moment_properties, "required": ["time"]},
-                    },
-                },
+                "properties": {"path": _PATH_PROPERTY, "moments": _moments_property("omit to leave the camera where it is", wide=False)},
                 "required": ["path", "moments"],
             },
             fn=self.view_replay,
+        )
+
+    def _engine_specs(self) -> tuple[ToolSpec, ...]:
+        return (
+            ToolSpec(
+                name="process_replay",
+                description=(
+                    "Record a replay with StarCraft II's own engine (Windows): every unit's position "
+                    "and state for the whole game, as the engine reports them, about every 0.7 s. "
+                    "After that, get_unit_positions (exact) and get_unit_paths answer any question "
+                    "about where this game's units were, at any time, without running StarCraft II "
+                    "again. Call it once per game you'll look at closely, before choosing moments "
+                    "for view_replay: the exact positions show where fights really were and where "
+                    "to point the camera. Takes about a minute for an 8-minute game on a computer "
+                    "without a graphics card (3 minutes for 27 minutes), in the background in a "
+                    "minimized StarCraft II window. Until it's done the answer is status "
+                    "'processing' with `ready_in_s`: call again then. Recordings are saved and "
+                    "reused. Only 1v1 games."
+                ),
+                input_schema={"type": "object", "properties": {"path": _PATH_PROPERTY}, "required": ["path"]},
+                fn=self.process_replay,
+            ),
+            self._engine_view_spec(),
+            ToolSpec(
+                name="get_unit_paths",
+                description=(
+                    "How units moved between two times, from a game recorded by process_replay "
+                    "(Windows): exact, as the engine reported them about every 0.7 s. Without "
+                    "`unit_type` or `ids`: each player's whole army over time (count, center, "
+                    "spread), up to 30 points. With them: each unit's own path (by unit id), "
+                    "simplified to at most 30 points, with gaps where it had no position (in a "
+                    "transport, not reported, or gone) and `became` where it changed type (a tank "
+                    "sieging, a morph) or owner. At most 5 minutes and 40 units per call."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": _PATH_PROPERTY,
+                        "from": {"type": "string", "description": "Start, m:ss"},
+                        "to": {"type": "string", "description": "End, m:ss (at most 5 minutes after `from`)"},
+                        "player": _PLAYER_PROPERTY,
+                        "unit_type": {"type": "string", "description": "Paths of each unit of this type, e.g. 'Stalker'"},
+                        "ids": {"type": "array", "items": {"type": "integer"}, "description": "Paths of these units (ids from a units_file or get_unit_positions)"},
+                    },
+                    "required": ["path", "from", "to"],
+                },
+                fn=self.get_unit_paths,
+            ),
         )
 
     def list_replays(self, args: JsonDict) -> JsonDict:
@@ -597,6 +645,9 @@ class ReplayTools:
 
         you = self._you(replay, args)
         players = self._select_players(replay, args.get("player"), you)
+        if self._recordings is not None and self._recordings.manifest(replay.replay_id) is not None:
+            loaded = self._recorded(replay, loop, loop)
+            return exact_positions(loaded, loop, players, you, _KINDS[kind], args.get("unit_type"), detail)
         out = []
         for p in players:
             estimates = estimate_player_units(
@@ -617,7 +668,14 @@ class ReplayTools:
                 entry["unknown"] = [_unknown_json(g, loop) for g in group_estimates(unknown)]
                 entry["unknown"].sort(key=lambda g: -sum(g["units"].values()))
             out.append(entry)
-        return {"time": format_clock(loop), "players": out}
+        result: JsonDict = {"time": format_clock(loop), "players": out}
+        if self._recordings is not None:
+            result["exact_positions"] = (
+                "This game is being recorded; exact positions come when process_replay says it's ready"
+                if self._recordings.being_written(replay.replay_id)
+                else "Call process_replay once to record this game; then positions here are exact"
+            )
+        return result
 
     def get_engagements(self, args: JsonDict) -> JsonDict:
         replay = self._cache.get(args["path"])
@@ -708,20 +766,83 @@ class ReplayTools:
         }
 
     def view_replay(self, args: JsonDict) -> JsonDict:
-        if self._viewer is None:
+        if isinstance(self._viewer, EngineReplayViewer):
+            replay, target = self._engine_target(args)
+            moments = [_moment(m) for m in args.get("moments") or []]
+            return _view_json(self._viewer.view(target, moments), replay, self._you(replay, args), engine=True)
+        if not isinstance(self._viewer, ReplayViewer):
             raise ValueError("Viewing replays in StarCraft II isn't available on this machine")
         path = Path(args["path"]).expanduser().resolve()
         replay = self._cache.get(path)
         you = self._you(replay, args)
         moments = [_moment(m) for m in args.get("moments") or []]
-        if isinstance(self._viewer, ReplayViewer) and any(m.wide for m in moments):
+        if any(m.wide for m in moments):
             raise ValueError("`wide` needs StarCraft II on Windows; on the Mac the camera is the game's own")
         target = ReplayToView(
             path, replay.replay_id, round(replay.duration_seconds), replay.map_hash, replay.base_build
         )
-        # Rendered through the API, SC2 doesn't draw the replay's player colors.
-        colors = isinstance(self._viewer, ReplayViewer)
-        return _view_json(self._viewer.view(target, moments), replay, you, colors)
+        return _view_json(self._viewer.view(target, moments), replay, you)
+
+    def process_replay(self, args: JsonDict) -> JsonDict:
+        if not isinstance(self._viewer, EngineReplayViewer):
+            raise ValueError("Processing replays needs StarCraft II on Windows")
+        replay, target = self._engine_target(args)
+        result = self._viewer.record(target)
+        if result.status != "ready":
+            return _view_json(result, replay, frozenset())
+        you = self._you(replay, args)
+        return {
+            "status": "ready",
+            "recorded": True,
+            "game_length": format_clock(replay.duration_loops),
+            "players": [{"name": p.name, "you": p.pid in you, "race": p.race, "id": p.pid} for p in replay.players],
+            "message": (
+                "Recorded. get_unit_positions now gives exact positions at any time, and "
+                "get_unit_paths how units moved; view_replay renders screenshots for the user."
+            ),
+        }
+
+    def _engine_target(self, args: JsonDict) -> tuple[ParsedReplay, ReplayToView]:
+        path = Path(args["path"]).expanduser().resolve()
+        replay = self._cache.get(path)
+        if replay.game_type != "1v1":
+            raise ValueError(f"Only 1v1 games can be processed; this one is {replay.game_type or 'not 1v1'}")
+        target = ReplayToView(
+            path, replay.replay_id, round(replay.duration_seconds), replay.map_hash, replay.base_build,
+            players=tuple((p.pid, p.name) for p in replay.players), length_loops=replay.duration_loops,
+        )  # fmt: skip
+        return replay, target
+
+    def get_unit_paths(self, args: JsonDict) -> JsonDict:
+        if self._recordings is None:
+            raise ValueError("Unit paths need a game recorded by process_replay (StarCraft II on Windows)")
+        replay = self._cache.get(args["path"])
+        first, last = seconds_to_loop(parse_clock(args["from"])), seconds_to_loop(parse_clock(args["to"]))
+        if not 0 <= first < last:
+            raise ValueError("`from` must be before `to`")
+        if first > replay.duration_loops:
+            raise ValueError(f"{args['from']} is after the game ended ({format_clock(replay.duration_loops)})")
+        if last - first > exact.MAX_PATH_LOOPS:
+            raise ValueError("At most 5 minutes per call")
+        loaded = self._recorded(replay, first, min(last, replay.duration_loops))
+        you = self._you(replay, args)
+        players = self._select_players(replay, args.get("player"), you)
+        ids = {int(i) for i in args.get("ids") or []}
+        unit_type = args.get("unit_type")
+        body = exact_paths(loaded, first, last, players, you, unit_type, ids)
+        return {"from": format_clock(first), "to": format_clock(last), "source": "recording"} | body
+
+    def _recorded(self, replay: ParsedReplay, first: int, last: int):
+        assert self._recordings is not None
+        try:
+            loaded = self._recordings.load(replay.replay_id, first, last)
+        except RecordingDamaged as e:
+            raise ValueError(f"The recording of this game is damaged ({e}); call process_replay to record it again") from e
+        if loaded is None:
+            if self._recordings.being_written(replay.replay_id):
+                raise ValueError("This game is being recorded; call process_replay to see when it's ready")
+            raise ValueError("This game hasn't been recorded yet: call process_replay first (it takes minutes)")
+        return loaded
 
 
     def replay_viewer_status(self, args: JsonDict) -> JsonDict:
@@ -777,8 +898,8 @@ def _moment(m: JsonDict) -> Moment:
     return Moment(round(parse_clock(m["time"])), center, m.get("note"), bool(m.get("wide", False)))
 
 
-def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], colors: bool = True) -> JsonDict:
-    if result.status != "ready":
+def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], engine: bool = False) -> JsonDict:
+    if result.status == "fast-forwarding":
         assert result.at_seconds is not None
         return {
             "status": result.status,
@@ -787,6 +908,26 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
             "ready_in_s": result.ready_in_s,
             "message": "StarCraft II is playing through the replay once. Call again with the same moments after ready_in_s.",
         }
+    if result.status == "processing":
+        out: JsonDict = {"status": "processing", "game_length": format_clock(replay.duration_loops)}
+        if result.at_seconds is not None:
+            out["recorded_up_to"] = format_clock(seconds_to_loop(result.at_seconds))
+        if result.elsewhere:
+            out["message"] = (
+                "Another program on this computer (e.g. another Claude or Codex session) is recording "
+                "this game. Call again with the same arguments in a minute."
+            )
+        else:
+            out["ready_in_s"] = result.ready_in_s
+            out["message"] = "StarCraft II is working on this replay. Call again with the same arguments after ready_in_s."
+        return out
+    if result.status == "busy":
+        return {
+            "status": "busy",
+            "processing": result.busy_with,
+            "ready_in_s": result.ready_in_s,
+            "message": "StarCraft II is busy with the work in `processing` (one engine run at a time). Call again after ready_in_s.",
+        }
     snapshots: dict[int, GameSnapshot] = {}
     moments = []
     for s in result.shots:
@@ -794,6 +935,13 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
         loop = max(0, min(loop, replay.duration_loops))
         if loop not in snapshots:
             snapshots[loop] = take_snapshot(replay, loop)
+        players = [_counts_json(p) for p in snapshots[loop].players]
+        if s.unit_rows is not None:
+            for entry, p in zip(players, snapshots[loop].players):
+                groups, more = exact.army_groups(s.unit_rows, p.player.pid)
+                entry["army_groups"] = groups
+                if more:
+                    entry["more_groups"] = more
         moments.append(
             {
                 "time": format_clock(seconds_to_loop(s.moment.seconds)),
@@ -802,21 +950,36 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
                 "note": s.moment.note,
                 "minimap": str(s.minimap),
                 "screenshot": str(s.screenshot),
-                "reused": s.reused,
             }
+            | ({"units_file": str(s.units)} if s.units is not None else {})
+            | {"reused": s.reused}
             | ({"wide": True} if s.moment.wide else {})
             | ({} if s.clock_read else {"clock_read": False})  # time_shown is the time asked for
-            | {"counts_at": _precise_clock(loop), "players": [_counts_json(p) for p in snapshots[loop].players]}
+            | {"counts_at": _precise_clock(loop), "players": players}
         )
-    out: JsonDict = {
+    out = {
         "status": "ready",
+        # On the Mac, the screenshots are the only view of where units were.
+        "positions": "exact" if engine else "screenshots",
         "players": [
-            {"name": p.name, "you": p.pid in you, "race": p.race} | ({"color": p.color} if colors else {})
+            {"name": p.name, "you": p.pid in you, "race": p.race}
+            # Rendered through the API, SC2 doesn't draw the replay's player colors.
+            | ({"id": p.pid} if engine else {"color": p.color})
             for p in replay.players
         ],
         "moments": moments,
     }
-    if len(json.dumps(out, ensure_ascii=False).encode()) > COUNTS_BUDGET_BYTES:
+    return _within_budget(out, moments, reusable=engine)
+
+
+def _within_budget(out: JsonDict, moments: list[JsonDict], reusable: bool) -> JsonDict:
+    """Shorten the answer in steps until it fits COUNTS_BUDGET_BYTES (as the server sends it).
+    Screenshot paths go last, and only `reusable` ones (Windows: the same shot comes back at once;
+    on the Mac an uncentered shot is taken again, perhaps elsewhere)."""
+    def size() -> int:
+        return len(json.dumps(out, ensure_ascii=False).encode())
+
+    if size() > COUNTS_BUDGET_BYTES:
         for m in moments:
             for p in m["players"]:
                 for key in _BREAKDOWNS:
@@ -825,6 +988,41 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], co
             "Per-type counts left out to keep the result small; call get_game_snapshot at a "
             "moment's counts_at for its breakdown."
         )
+    for keep in (2, 0):
+        if size() <= COUNTS_BUDGET_BYTES or not any("army_groups" in p for m in moments for p in m["players"]):
+            break
+        for m in moments:
+            for p in m["players"]:
+                if "army_groups" in p:
+                    dropped = len(p["army_groups"]) - keep
+                    if dropped > 0:
+                        p["more_groups"] = p.get("more_groups", 0) + dropped
+                    p["army_groups"] = p["army_groups"][:keep]
+                    if not keep:
+                        del p["army_groups"]
+        out["note"] = (
+            "Per-type counts and some army groups left out to keep the result small; each moment's "
+            "units_file has every unit, and get_unit_positions gives the groups at counts_at."
+        )
+    if size() > COUNTS_BUDGET_BYTES:  # long notes: the caller wrote them, in the order of `moments`
+        for m in moments:
+            m.pop("note", None)
+        out["note"] = (out.get("note", "") + " Your notes aren't echoed back, to keep the result small.").strip()
+    note = out.get("note", "")
+    uncounted = 0
+    while size() > COUNTS_BUDGET_BYTES and uncounted < len(moments):  # the last moments' counts
+        del moments[len(moments) - 1 - uncounted]["players"]
+        uncounted += 1
+        out["note"] = (note + " The last moments have no counts; get_game_snapshot at their counts_at has them.").strip()
+    note = out.get("note", "")
+    left_out: list[str] = []
+    while reusable and size() > COUNTS_BUDGET_BYTES and len(moments) > 1:  # long file paths: the rest next time
+        left_out.insert(0, moments.pop()["time"])
+        out["left_out"] = left_out
+        out["note"] = (
+            note + " The moments at `left_out` are ready but didn't fit; ask for them in another "
+            "call (they're reused at once)."
+        ).strip()
     return out
 
 
@@ -1021,3 +1219,178 @@ def _counts(names) -> dict[str, int]:
 def _num(x: float) -> int | float:
     """50.0 -> 50, 50.5 -> 50.5 (zerglings use half supply)."""
     return int(x) if x == int(x) else x
+
+
+# --- from a recording (Windows) ---
+
+
+def exact_positions(loaded, loop: int, players, you: frozenset[int], kinds: frozenset[str], unit_type: str | None, detail: str) -> JsonDict:
+    manifest = loaded.manifest
+    segment = loaded.segments[manifest.segment_index(loop)]
+    as_of, state = segment.state_at(manifest.clamp(loop))
+    offset = round((as_of - loop) / LOOPS_PER_SECOND, 2)
+    out = []
+    for p in players:
+        known, unknown = exact.placed(state, p.pid, kinds, unit_type)
+        entry: JsonDict = {"name": p.name, "you": p.pid in you, "race": p.race}
+        if detail == "units":
+            entry["units"] = [_exact_unit_json(u.row, (u.x, u.y), offset) for u in sorted(known, key=lambda u: (u.type, u.row["id"]))]
+            entry["units"] += [_exact_unit_json(r, None, offset) for r in sorted(unknown, key=lambda r: (r["type"], r["id"]))]
+        else:
+            entry["groups"] = [_exact_group_json(g, offset) for g in exact.groups(known)]
+            entry["unknown"] = _exact_unknown_json(unknown, as_of)
+        out.append(entry)
+    return {"time": format_clock(loop), "source": "recording", "as_of": _precise_clock(as_of), "players": out}
+
+
+_RECORDED_FIELDS = ("hp", "hp_max", "shield", "shield_max", "energy", "energy_max", "build_progress", "cloak", "burrowed", "flying", "in")
+
+
+def _exact_unit_json(row: dict, at: tuple[float, float] | None, offset: float) -> JsonDict:
+    out: JsonDict = {"id": row["id"], "type": row["type"]}
+    if at is not None:
+        out["position"] = [round(at[0], 1), round(at[1], 1)]
+        out |= {"radius": 0, "confidence": "exact", "evidence": "recording", "evidence_offset_s": offset}
+    else:
+        out["reason"] = _no_position(row)
+    for key in _RECORDED_FIELDS:
+        if key in row:
+            value = row[key]
+            out[key] = round(value, 2) if isinstance(value, float) else value
+    return out
+
+
+def _exact_group_json(group: list, offset: float) -> JsonDict:
+    (cx, cy), spread = exact.center_and_spread(group)
+    return {
+        "units": exact.type_counts(u.type for u in group),
+        "center": [round(cx), round(cy)],
+        "spread": round(spread, 1),
+        "radius": round(spread, 1),  # each position is exact: only the spread
+        "confidence": "exact",
+        "evidence": {"recording": len(group)},
+        "evidence_offset_s": [offset, offset],
+    }
+
+
+def _exact_unknown_json(rows: list[dict], as_of: int) -> list[JsonDict]:
+    by_reason: dict[str, list[dict]] = {}
+    for r in rows:
+        by_reason.setdefault(_no_position(r), []).append(r)
+    out = []
+    for reason, group in sorted(by_reason.items()):
+        entry: JsonDict = {"units": exact.type_counts(r["type"] for r in group), "reason": reason}
+        seen = [(r["last_x"], r["last_y"], r["last_loop"]) for r in group if "last_x" in r]
+        if seen:
+            entry["last_seen"] = [round(sum(x for x, _, _ in seen) / len(seen)), round(sum(y for _, y, _ in seen) / len(seen))]
+            entry["evidence_offset_s"] = [round((min(l for *_, l in seen) - as_of) / LOOPS_PER_SECOND, 1), round((max(l for *_, l in seen) - as_of) / LOOPS_PER_SECOND, 1)]
+        out.append(entry)
+    return out
+
+
+def _no_position(row: dict) -> str:
+    return "in a transport or building" if "in" in row else "position not reported"
+
+
+def exact_paths(loaded, first: int, last: int, players, you: frozenset[int], unit_type: str | None, ids: set[int]) -> JsonDict:
+    pids = {p.pid for p in players}
+    if not unit_type and not ids:
+        series: dict[int, list[tuple[int, int, tuple[float, float], float]]] = {pid: [] for pid in pids}
+        for loop, state in exact.states_between(loaded, first, last):
+            for pid in pids:
+                known, _ = exact.placed(state, pid, exact.ARMY)
+                if known:
+                    center, spread = exact.center_and_spread(known)
+                    series[pid].append((loop, len(known), center, spread))
+        return {"players": [
+            {"name": p.name, "you": p.pid in you, "race": p.race, "army": [
+                {"time": _precise_clock(loop), "army_units": n, "center": [round(c[0]), round(c[1])], "spread": round(sp, 1)}
+                for loop, n, c, sp in _evenly(series[p.pid], exact.MAX_PATH_POINTS)
+            ]}
+            for p in players
+        ]}  # fmt: skip
+    kinds = frozenset({"army", "support", "other", "worker", "structure"})
+    tracks: dict[int, dict] = {}
+    for loop, state in exact.states_between(loaded, first, last):
+        for row in state.values():
+            track = tracks.get(row["id"])
+            if track is None:
+                # Picked once, then followed by id: a unit that morphs (a tank sieging) or
+                # changes owner stays on its path. Ids asked for are followed whatever they are.
+                if row["owner"] not in pids or (row["id"] not in ids if ids else not exact.counted(row, kinds, unit_type)):
+                    continue
+                track = tracks[row["id"]] = {
+                    "id": row["id"], "type": row["type"], "owner": row["owner"], "now": (row["type"], row["owner"]),
+                    "became": [], "runs": [[]], "gaps": [], "gap": None,
+                }  # fmt: skip
+            elif (row["type"], row["owner"]) != track["now"]:
+                (type_, owner), track["now"] = track["now"], (row["type"], row["owner"])
+                change = {"time": _precise_clock(loop)}
+                change |= {"type": row["type"]} if row["type"] != type_ else {}
+                change |= {"owner": row["owner"]} if row["owner"] != owner else {}
+                track["became"].append(change)
+            if "x" in row and "y" in row:
+                _close_gap(track, loop)
+                track["runs"][-1].append((loop, row["x"], row["y"]))
+            else:
+                _open_gap(track, loop, _no_position(row))
+        for unit_id, track in tracks.items():
+            if unit_id not in state:
+                _open_gap(track, loop, "gone")
+        if len(tracks) > exact.MAX_PATH_UNITS:
+            raise ValueError(f"More than {exact.MAX_PATH_UNITS} units match; narrow it with `ids`, a shorter time or one player")
+    units = []
+    for _, track in sorted(tracks.items()):
+        _close_gap(track, None)
+        units.append({k: track[k] for k in ("id", "type", "owner", "became", "gaps")} | {"runs": [r for r in track["runs"] if r]})
+    tolerance = exact.PATH_TOLERANCE
+    while True:
+        out = {"units": [_path_json(u, tolerance) for u in units]}
+        if len(json.dumps(out, ensure_ascii=False).encode()) <= COUNTS_BUDGET_BYTES:
+            return out
+        if tolerance > 64:
+            raise ValueError("Too many path points; ask for a shorter time or fewer units")
+        tolerance *= 2
+
+
+def _open_gap(track: dict, loop: int, why: str) -> None:
+    if track["gap"] is None or track["gap"]["why"] != why:
+        _close_gap(track, loop)
+        track["gap"] = {"from": loop, "why": why}
+        if track["runs"][-1]:
+            track["runs"].append([])
+
+
+def _close_gap(track: dict, loop: int | None) -> None:
+    gap = track["gap"]
+    if gap is not None:
+        track["gaps"].append({"from": _precise_clock(gap["from"]), "to": _precise_clock(loop) if loop is not None else None, "why": gap["why"]})
+        track["gap"] = None
+
+
+def _path_json(unit: dict, tolerance: float) -> JsonDict:
+    points: list[tuple[int, float, float]] = []
+    while True:
+        points = [p for run in unit["runs"] for p in exact.simplify(run, tolerance)]
+        if len(points) <= exact.MAX_PATH_POINTS or tolerance > 64:
+            break
+        tolerance *= 2
+    thinned = len(points) > exact.MAX_PATH_POINTS  # many short runs between gaps
+    if thinned:
+        points = _evenly(points, exact.MAX_PATH_POINTS)
+    return (
+        {"id": unit["id"], "type": unit["type"], "owner": unit["owner"]}
+        | ({"became": unit["became"]} if unit["became"] else {})
+        | {"points": [[_precise_clock(loop), round(x, 1), round(y, 1)] for loop, x, y in points]}
+        | ({"points_thinned": "more than 30 points between its gaps; ask for a shorter time for all of them"} if thinned else {})
+        | ({"gaps": unit["gaps"]} if unit["gaps"] else {})
+    )
+
+
+def _evenly(items: list, n: int) -> list:
+    """At most n items, evenly spread, the first and last kept."""
+    if len(items) <= n:
+        return items
+    step = (len(items) - 1) / (n - 1)
+    return [items[round(i * step)] for i in range(n)]
+
