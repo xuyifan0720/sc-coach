@@ -168,6 +168,10 @@ class ReplayViewer:
         self._lock = threading.Lock()  # one SC2, one viewer at a time
         self._scanned: str | None = None  # replay_id that SC2 has played through to the end
 
+    @property
+    def shots_dir(self) -> Path:
+        return self._shots_dir
+
     def view(self, replay: ReplayToView, moments: list[Moment]) -> ViewResult:
         check_moments(replay, moments)
         with self._lock:
@@ -345,7 +349,7 @@ class ReplayViewer:
             # Looked up only now: SC2 downloads the map file when it opens the replay.
             bounds = self._bounds_for(replay.map_hash) if replay.map_hash else None
             if bounds is None:
-                raise ViewerError("Can't move the camera: the map file isn't in SC2's cache")
+                raise ViewerError("Can't move the camera: the map file isn't in SC2's cache, or can't be read")
             self._screen.click(*self._layout().minimap_point(*m.center, bounds))
             self._screen.sleep(CAMERA_SETTLE_S)
         screenshot, minimap = shot_paths(folder, m)

@@ -450,13 +450,26 @@ def test_view_replay_on_windows(tmp_path):
     assert "wide" in view.input_schema["properties"]["moments"]["items"]["properties"]
     result = view.fn({"path": "game.SC2Replay", "moments": [{"time": "5:00"}, {"time": "6:00", "wide": True}]})
     assert result["positions"] == "exact" and "recorded" not in result
-    assert result["players"][0] == {"name": "SpeCial", "you": False, "race": "Terran", "id": 1}  # no color: the images don't use it
+    # Not a ladder game: no color, since custom games' colors in the images aren't known.
+    assert result["players"][0] == {"name": "SpeCial", "you": False, "race": "Terran", "id": 1}
     moment = result["moments"][0]
     assert moment["units_file"].endswith("_units.jsonl")
     terran = moment["players"][0]
     assert terran["army_groups"][0] == {"units": {"Marine": 2}, "center": [108, 50], "spread": 0.5}
     assert {"units": {"Marine": 1, "Medivac": 1}, "center": [60, 60], "spread": 0.0} in terran["army_groups"]  # cargo at its carrier
     assert render.requests[-1]["moments"][-1]["distance"] == 60.0
+
+
+def test_ladder_players_get_their_colors_in_the_images(tmp_path):
+    from dataclasses import replace
+
+    class Ladder:
+        def get(self, path):
+            return replace(REPLAY, category="Ladder")  # recorded as player 1 Red, player 2 Blue
+
+    tools = ReplayTools(Ladder(), viewer=engine_viewer(tmp_path, FakeRender()))
+    result = tools.view_replay({"path": "game.SC2Replay", "moments": [{"time": "5:00"}]})
+    assert [(p["id"], p["color"]) for p in result["players"]] == [(1, "Blue"), (2, "Red")]  # the API swaps them
 
 
 def test_only_1v1_games_are_processed(tmp_path):
