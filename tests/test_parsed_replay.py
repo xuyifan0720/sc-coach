@@ -63,8 +63,8 @@ def test_invalid_files_raise_invalid_replay_error(content):
     [
         ((5, 0, 12), "89720"), ((5, 0, 13), "89720"),
         ((5, 0, 14), "96883"), ((5, 0, 15), "96883"),  # the ids changed in 5.0.14
-        ((5, 0, 16), "97364"), ((5, 0, 17), "97364"), ((5, 0, 18), "97364"),
-        ((5, 0, 11), None), ((4, 11, 4), None),  # older: sc2reader's own choice
+        ((5, 0, 16), "97364"), ((5, 0, 17), "97364"),
+        ((5, 0, 11), None), ((4, 11, 4), None), ((5, 0, 18), None),  # unchecked: sc2reader's own choice
     ],
 )  # fmt: skip
 def test_ability_table_by_patch(patch, table):
@@ -92,8 +92,9 @@ def test_the_table_follows_the_patch_not_the_build(version, build, table):
     assert _sc2reader_replay(version, build)._get_datapack().id == table
 
 
-def test_older_patches_keep_sc2readers_choice():
-    assert _sc2reader_replay((5, 0, 11), 88500)._get_datapack() == "sc2reader's choice"
+@pytest.mark.parametrize(("version", "build"), [((5, 0, 11), 88500), ((5, 0, 18), 99000)])
+def test_unchecked_patches_keep_sc2readers_choice(version, build):
+    assert _sc2reader_replay(version, build)._get_datapack() == "sc2reader's choice"
 
 
 def test_base_build_is_the_engine_not_the_release(monkeypatch):
@@ -105,6 +106,8 @@ def test_base_build_is_the_engine_not_the_release(monkeypatch):
         tracker_events=[], players=[], release_string="5.0.15.96592", build=96592, base_build=95841,
         map_name="Ruby Rock LE", frames=0, map_hash=None, end_time=None, real_type="1v1", category="Ladder",
     )  # fmt: skip
-    monkeypatch.setattr(sc2reader_loader._FACTORY, "load", lambda *args, **kwargs: game)
+    loaded = []
+    monkeypatch.setattr(sc2reader_loader._FACTORY, "load", lambda cls, *args, **kwargs: loaded.append(cls) or game)
     parsed = load_parsed_replay(b"", "id")
     assert (parsed.game_version, parsed.base_build) == ("5.0.15.96592", 95841)
+    assert loaded == [_Replay]  # our Replay, which picks sc2reader's tables by patch

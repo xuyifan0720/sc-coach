@@ -44,19 +44,22 @@ HALLUCINATION_WINDOW = seconds_to_loop(1)  # the cast is instant: the unit appea
 # Build ability suffixes whose structure has a different type name.
 _BUILT_TYPES = {"CreepTumor": ("CreepTumorQueen", "CreepTumor"), "NydusCanal": ("NydusWorm",)}
 
-# sc2reader's ability table (ids -> names) for each patch since 5.0.12, newest first. sc2reader
+# sc2reader's ability table (ids -> names) for each patch from 5.0.12 to 5.0.17, newest first. sc2reader
 # picks it by build number, with cutoffs that don't match the patches: the ids changed in
 # 5.0.14 (93333), not at its 95122, and the first 5.0.16 builds (97172, 97337) are below its
 # 97364. China's servers also number builds their own way (5.0.15.95435 at the 2025 relaunch,
 # against the global 5.0.15.95299), while the patch in the header is the same on every server.
 # Checked on the user's games of each patch: with these tables every ability id that differs
 # between them is used by the right race (Chrono Boost by Protoss, Overseer morphs by Zerg).
+# Later patches are left to sc2reader, whose updates may bring a table for them.
 _TABLES_BY_PATCH = (((5, 0, 16), "97364"), ((5, 0, 14), "96883"), ((5, 0, 12), "89720"))
+_LAST_CHECKED_PATCH = (5, 0, 17)
 
 
 def ability_table(patch: tuple[int, ...]) -> str | None:
-    """sc2reader's ability table for a patch like (5, 0, 15); None before 5.0.12 (sc2reader's own choice)."""
-    if patch[:2] != (5, 0):
+    """sc2reader's ability table for a patch like (5, 0, 15); None (sc2reader's own choice) outside
+    the patches checked, 5.0.12 to 5.0.17."""
+    if not (5, 0, 12) <= patch <= _LAST_CHECKED_PATCH:
         return None
     return next((table for first, table in _TABLES_BY_PATCH if patch >= first), None)
 
