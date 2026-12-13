@@ -76,6 +76,8 @@ StarCraft II itself, where it's installed, works differently by platform:
   use, and never quit it: the user would have to log in again.
 Both are slow and reading replay data is cheap: first find every moment worth seeing
 with the data tools, then ask for all of them in one call.
+For a report page, `export_images` copies the screenshots you use, small enough to
+publish, into a folder you choose.
 """
 
 logger = logging.getLogger(__name__)
