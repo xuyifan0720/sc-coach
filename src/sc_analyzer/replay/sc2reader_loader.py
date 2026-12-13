@@ -12,6 +12,7 @@ import struct
 from dataclasses import dataclass
 
 import sc2reader
+from sc2reader.data import datapacks
 from sc2reader.engine import GameEngine
 from sc2reader.engine.plugins import ContextLoader, GameHeartNormalizer, SelectionTracker
 from sc2reader.exceptions import SC2ReaderError
@@ -43,6 +44,31 @@ HALLUCINATION_WINDOW = seconds_to_loop(1)  # the cast is instant: the unit appea
 # Build ability suffixes whose structure has a different type name.
 _BUILT_TYPES = {"CreepTumor": ("CreepTumorQueen", "CreepTumor"), "NydusCanal": ("NydusWorm",)}
 
+# sc2reader's ability table (ids -> names) for each patch since 5.0.12, newest first. sc2reader
+# picks it by build number, with cutoffs that don't match the patches: the ids changed in
+# 5.0.14 (93333), not at its 95122, and the first 5.0.16 builds (97172, 97337) are below its
+# 97364. China's servers also number builds their own way (5.0.15.95435 at the 2025 relaunch,
+# against the global 5.0.15.95299), while the patch in the header is the same on every server.
+# Checked on the user's games of each patch: with these tables every ability id that differs
+# between them is used by the right race (Chrono Boost by Protoss, Overseer morphs by Zerg).
+_TABLES_BY_PATCH = (((5, 0, 16), "97364"), ((5, 0, 14), "96883"), ((5, 0, 12), "89720"))
+
+
+def ability_table(patch: tuple[int, ...]) -> str | None:
+    """sc2reader's ability table for a patch like (5, 0, 15); None before 5.0.12 (sc2reader's own choice)."""
+    if patch[:2] != (5, 0):
+        return None
+    return next((table for first, table in _TABLES_BY_PATCH if patch >= first), None)
+
+
+class _Replay(sc2reader.resources.Replay):
+    def _get_datapack(self):
+        table = ability_table(tuple(self.versions[1:4])) if self.expansion == "LotV" else None
+        return datapacks["LotV"][table] if table else super()._get_datapack()
+
+
+_FACTORY = sc2reader.factories.SC2Factory()  # like sc2reader.load_replay's: no plugins, no cache
+
 
 def load_parsed_replay(data: bytes, replay_id: str, name: str = "replay") -> ParsedReplay:
     """Parse replay file contents. `name` is only used in error messages."""
@@ -52,7 +78,7 @@ def load_parsed_replay(data: bytes, replay_id: str, name: str = "replay") -> Par
         plugins=[GameHeartNormalizer(), ContextLoader(), SelectionTracker(), recorder]
     )
     try:
-        replay = sc2reader.load_replay(io.BytesIO(data), load_level=4, engine=engine)
+        replay = _FACTORY.load(_Replay, io.BytesIO(data), load_level=4, engine=engine)
     except _DECODE_ERRORS as e:
         raise InvalidReplayError(f"{name}: not a readable SC2 replay ({type(e).__name__}: {e})") from e
 
@@ -103,7 +129,7 @@ def load_parsed_replay(data: bytes, replay_id: str, name: str = "replay") -> Par
         replay_id=replay_id,
         map_name=replay.map_name,
         game_version=replay.release_string,
-        base_build=replay.build,
+        base_build=replay.base_build,  # the engine that plays it: a hotfix (5.0.15.96592) can run an older one (95841)
         duration_loops=replay.frames,
         players=tuple(_player(p) for p in replay.players),
         units=units,
