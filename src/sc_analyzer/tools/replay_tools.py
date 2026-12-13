@@ -390,8 +390,10 @@ class ReplayTools:
                 "`totals` has the counts) and `units_file`, one JSON line per unit (id, owner, "
                 "type, x, y, hp, shield, energy, ...; cargo has `in`, its carrier's id). The camera "
                 "goes to `center` (without one, to the biggest group of army units); the view is "
-                "about 30 map units across, `wide` about 40. Fog of war is off; the images don't "
-                "use the players' colors from the replay (tell them apart with the units data). "
+                "about 30 map units across, `wide` about 40. Fog of war is off. Colors: in ladder "
+                "games the images draw player 1 blue and player 2 red (not the replay's own "
+                "colors), and each player's `color` says which; other games have no `color`, so "
+                "tell the players apart with the units data (`owner` is the player's `id`). "
                 "Units still in production, and units inside a Nydus network, aren't reported.\n"
                 + _WATCH_FIRST + _COUNTS_TEXT +
                 "StarCraft II plays the game from the start to the latest new moment in a visible "
@@ -963,13 +965,25 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], en
         "positions": "exact" if engine else "screenshots",
         "players": [
             {"name": p.name, "you": p.pid in you, "race": p.race}
-            # Rendered through the API, SC2 doesn't draw the replay's player colors.
-            | ({"id": p.pid} if engine else {"color": p.color})
+            | ({"id": p.pid} | _engine_color(replay, p.pid) if engine else {"color": p.color})
             for p in replay.players
         ],
         "moments": moments,
     }
     return _within_budget(out, moments, reusable=engine)
+
+
+# The colors the SC2 API draws a ladder game's players in. Ladder replays record player 1 Red
+# and player 2 Blue, but the API draws them the other way round (seen on build 98745 in four
+# games, with the user as player 1 in two and as player 2 in the other two). Custom games are
+# drawn differently and haven't been studied enough to state.
+_LADDER_ENGINE_COLORS = {1: "Blue", 2: "Red"}
+
+
+def _engine_color(replay: ParsedReplay, pid: int) -> JsonDict:
+    """The player's color in Windows screenshots, where it's known."""
+    color = _LADDER_ENGINE_COLORS.get(pid) if replay.category == "Ladder" else None
+    return {"color": color} if color else {}
 
 
 def _within_budget(out: JsonDict, moments: list[JsonDict], reusable: bool) -> JsonDict:
