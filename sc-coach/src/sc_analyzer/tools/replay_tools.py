@@ -40,6 +40,7 @@ from sc_analyzer.replay.parser import InvalidReplayError, ReplayInfo, read_repla
 from sc_analyzer.tools.compare_tool import CompareTool, SearchTool
 from sc_analyzer.tools.query_tool import QueryTool
 from sc_analyzer.tools.registry import JsonDict, ToolSpec
+from sc_analyzer.viewer.export import MAX_IMAGES, export_images
 from sc_analyzer.viewer.replay_viewer import (
     MAX_MOMENTS,
     Moment,
@@ -349,6 +350,36 @@ class ReplayTools:
             self._viewer_specs() if isinstance(self._viewer, ReplayViewer)
             else self._engine_specs() if isinstance(self._viewer, EngineReplayViewer)
             else ()
+        ) + ((self._export_spec(),) if self._viewer is not None else ())
+
+    def _export_spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="export_images",
+            description=(
+                "Small copies of view_replay's images, for a report page the user will open or "
+                "share. Each screenshot or minimap you list (paths view_replay returned) is saved "
+                "as a JPEG in `folder`, named `<replay>_<name>.jpg`: screenshots at most 1600 px "
+                "wide (about 300 KB), minimaps at their own size (about 60 KB), so 20 moments come "
+                "to about 7.5 MB. The originals stay in a cache that is trimmed, so a report "
+                "should use these copies. Put `folder` where your page's files belong (your "
+                "scratchpad or workspace, e.g. `<report>/img`) and reference the files by "
+                "relative path. "
+                f"At most {MAX_IMAGES} images per call; images no longer in the "
+                "cache are listed in `missing` (ask view_replay for them again)."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "`screenshot` and `minimap` paths from view_replay",
+                    },
+                    "folder": {"type": "string", "description": "Absolute path of the folder to write the copies in (created if missing)"},
+                },
+                "required": ["images", "folder"],
+            },
+            fn=self.export_images,
         )
 
     def _viewer_specs(self) -> tuple[ToolSpec, ...]:
@@ -390,15 +421,17 @@ class ReplayTools:
                 "`totals` has the counts) and `units_file`, one JSON line per unit (id, owner, "
                 "type, x, y, hp, shield, energy, ...; cargo has `in`, its carrier's id). The camera "
                 "goes to `center` (without one, to the biggest group of army units); the view is "
-                "about 30 map units across, `wide` about 40. Fog of war is off; the images don't "
-                "use the players' colors from the replay (tell them apart with the units data). "
+                "about 30 map units across, `wide` about 40. Fog of war is off. Colors: in ladder "
+                "games the images draw player 1 blue and player 2 red (not the replay's own "
+                "colors), and each player's `color` says which; other games have no `color`, so "
+                "tell the players apart with the units data (`owner` is the player's `id`). "
                 "Units still in production, and units inside a Nydus network, aren't reported.\n"
                 + _WATCH_FIRST + _COUNTS_TEXT +
                 "StarCraft II plays the game from the start to the latest new moment in a visible "
                 "window, in the background: up to a few minutes for moments late in a long game. "
                 "Until it's done the answer is status 'processing' with `ready_in_s`: call again "
                 "with the same moments then. Shots are saved and reused by later calls. Only 1v1 "
-                "games."
+                "games. For a report page, export_images makes small copies."
             ),
             input_schema={
                 "type": "object",
@@ -424,7 +457,8 @@ class ReplayTools:
                 "camera on `center`, and saves a screenshot plus an enlarged minimap. Returns file "
                 "paths: open them with your file-reading tool, minimaps first (cheap: where every "
                 "unit is), then screenshots of the moments you want to judge closely. The "
-                "screenshots are also what to show the user.\n"
+                "screenshots are also what to show the user (for a report page, export_images "
+                "makes small copies).\n"
                 + _WATCH_FIRST + _COUNTS_TEXT +
                 "The first call on a replay may return status 'fast-forwarding': SC2 plays "
                 "through the game once (about 7 s per game minute); call again with the same "
@@ -783,6 +817,23 @@ class ReplayTools:
         )
         return _view_json(self._viewer.view(target, moments), replay, you)
 
+    def export_images(self, args: JsonDict) -> JsonDict:
+        if self._viewer is None:
+            raise ValueError("No screenshots on this machine")
+        folder = Path(str(args["folder"])).expanduser()
+        result = export_images([str(i) for i in args["images"]], folder, self._viewer.shots_dir)
+        out: JsonDict = {
+            "folder": str(folder),
+            "images": [
+                {"from": e.source, "file": e.file, "width": e.width, "height": e.height, "bytes": e.bytes}
+                for e in result.images
+            ],
+            "total_bytes": sum(e.bytes for e in result.images),
+        }
+        if result.missing:
+            out["missing"] = result.missing
+        return out
+
     def process_replay(self, args: JsonDict) -> JsonDict:
         if not isinstance(self._viewer, EngineReplayViewer):
             raise ValueError("Processing replays needs StarCraft II on Windows")
@@ -963,13 +1014,25 @@ def _view_json(result: ViewResult, replay: ParsedReplay, you: frozenset[int], en
         "positions": "exact" if engine else "screenshots",
         "players": [
             {"name": p.name, "you": p.pid in you, "race": p.race}
-            # Rendered through the API, SC2 doesn't draw the replay's player colors.
-            | ({"id": p.pid} if engine else {"color": p.color})
+            | ({"id": p.pid} | _engine_color(replay, p.pid) if engine else {"color": p.color})
             for p in replay.players
         ],
         "moments": moments,
     }
     return _within_budget(out, moments, reusable=engine)
+
+
+# The colors the SC2 API draws a ladder game's players in. Ladder replays record player 1 Red
+# and player 2 Blue, but the API draws them the other way round (seen on build 98745 in four
+# games, with the user as player 1 in two and as player 2 in the other two). Custom games are
+# drawn differently and haven't been studied enough to state.
+_LADDER_ENGINE_COLORS = {1: "Blue", 2: "Red"}
+
+
+def _engine_color(replay: ParsedReplay, pid: int) -> JsonDict:
+    """The player's color in Windows screenshots, where it's known."""
+    color = _LADDER_ENGINE_COLORS.get(pid) if replay.category == "Ladder" else None
+    return {"color": color} if color else {}
 
 
 def _within_budget(out: JsonDict, moments: list[JsonDict], reusable: bool) -> JsonDict:

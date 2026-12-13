@@ -88,6 +88,10 @@ class EngineReplayViewer:
         self._unpublished: dict[Path, Shot] = {}  # shots whose pointer couldn't be written
         self._new: set[Path] = set()  # pointers rendered for a call that hasn't been answered yet
 
+    @property
+    def shots_dir(self) -> Path:
+        return self._shots_dir
+
     def record(self, replay: ReplayToView) -> ViewResult:
         """The game's recording (process_replay), made in a minimized engine; "processing" (or
         "busy") while the engine works. Polling is always right: it starts once nothing runs."""
