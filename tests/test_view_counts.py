@@ -171,3 +171,61 @@ def test_view_replay_on_windows_gives_counts_at_the_rendered_loop(tmp_path):
     [moment] = tools.view_replay({"path": "game.SC2Replay", "moments": [{"time": "5:00"}]})["moments"]
     assert players(moment)[1]["army"] == {"Stalker": 1}  # FakeRender shows the loop after 5:00
     assert moment["counts_at"] == "5:00.04"
+
+
+# --- replay_viewer_status and close_replay (Mac) ---
+
+
+def test_status_schema_takes_an_optional_path(mac):
+    _, tools = mac
+    specs = {s.name: s for s in tools.specs()}
+    schema = specs["replay_viewer_status"].input_schema
+    assert "path" in schema["properties"] and schema["required"] == []
+    assert "path" not in specs["close_replay"].input_schema["properties"]
+    assert "warning" in specs["replay_viewer_status"].description
+    assert "replay_viewer_status" in specs["view_replay"].description
+
+
+def test_status_json_keeps_its_fields_and_adds_the_new_ones(mac):
+    sc2, tools = mac
+    status = tools.replay_viewer_status({})
+    assert {"sc2_running", "replay", "on_screen", "clock"} <= set(status)
+    assert status["state"] == "menu" and status["client_build"] == 98745
+    assert status["permissions"] == {"accessibility": True, "screen_recording": True}
+    assert "target" not in status and "warning" not in status
+
+
+def test_status_with_a_replay_from_another_build_warns(mac, tmp_path, monkeypatch):
+    sc2, tools = mac
+    sc2.build = 98310
+    path = tmp_path / "game.SC2Replay"
+    path.touch()
+    monkeypatch.setattr("sc_analyzer.tools.replay_tools.read_replay_info", lambda path: REPLAY)
+    status = tools.replay_viewer_status({"path": str(path)})
+    assert status["target"]["build"] == 98745 and "build 98745" in status["warning"]
+
+
+def test_status_with_an_unreadable_target_keeps_the_rest(mac, tmp_path, monkeypatch):
+    sc2, tools = mac
+
+    def broken(path):
+        raise KeyError("m_version")
+
+    path = tmp_path / "malformed.SC2Replay"
+    path.touch()
+    monkeypatch.setattr("sc_analyzer.tools.replay_tools.read_replay_info", broken)
+    status = tools.replay_viewer_status({"path": str(path)})
+    assert status["target"] == {"path": str(path.resolve()), "build": None}
+    assert status["sc2_running"] is True and status["state"] == "menu" and status["warning"] is None
+
+
+def test_close_replay_reports_what_sc2_did(mac):
+    from pathlib import Path
+
+    sc2, tools = mac
+    assert tools.close_replay({}) == {"closed": None, "sc2_running": True, "state": "menu", "message": "No replay was open."}
+    old = Path("/replays/old.SC2Replay")
+    sc2.loaded, sc2.quit_exits = old, True
+    result = tools.close_replay({})
+    assert result["closed"]["path"] == str(old)
+    assert (result["sc2_running"], result["state"]) == (False, "stopped") and "exited" in result["message"]

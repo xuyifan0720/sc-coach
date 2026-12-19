@@ -80,6 +80,8 @@ def _absolute(value: object) -> Path:
 
 def mac_executables(directory: Path) -> list[Path]:
     """SC2 engines in an install root (one per patch in Versions/Base<build>) or in one version folder."""
+    if directory.parent.name == "Versions" and directory.name.startswith("Base") and directory.name[4:].isdigit():
+        directory = directory.parent.parent  # a running replay can switch to a sibling build
     return [exe for exe in (directory / MAC_EXECUTABLE, *directory.glob(f"Versions/Base*/{MAC_EXECUTABLE}"))
             if exe.is_file()]
 

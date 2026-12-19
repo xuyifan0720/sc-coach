@@ -73,7 +73,10 @@ StarCraft II itself, where it's installed, works differently by platform:
   estimates, and the minimap and screenshots are the way to see where units were.
   StarCraft II must already be running (the user starts it from Battle.net and logs in);
   it switches replays by itself. Drive it only through these tools, never by computer
-  use, and never quit it: the user would have to log in again.
+  use, and never quit it: the user would have to log in again. A replay from an older
+  build swaps SC2 for that version, and leaving it may close SC2: before opening a
+  different replay, call `replay_viewer_status` with its `path` and tell the user any
+  `warning`.
 Both are slow and reading replay data is cheap: first find every moment worth seeing
 with the data tools, then ask for all of them in one call.
 For a report page, `export_images` copies the screenshots you use, small enough to
