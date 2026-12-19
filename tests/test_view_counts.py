@@ -224,7 +224,8 @@ def test_close_replay_reports_what_sc2_did(mac):
 
     sc2, tools = mac
     assert tools.close_replay({}) == {"closed": None, "sc2_running": True, "state": "menu", "message": "No replay was open."}
-    sc2.loaded, sc2.quit_exits = Path("/replays/old.SC2Replay"), True
+    old = Path("/replays/old.SC2Replay")
+    sc2.loaded, sc2.quit_exits = old, True
     result = tools.close_replay({})
-    assert result["closed"]["path"] == "/replays/old.SC2Replay"
+    assert result["closed"]["path"] == str(old)
     assert (result["sc2_running"], result["state"]) == (False, "stopped") and "exited" in result["message"]
