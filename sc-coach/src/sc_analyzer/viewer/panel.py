@@ -61,3 +61,13 @@ def parse_panel(lines: list[str]) -> PanelState | None:
 def is_login_screen(lines: list[str]) -> bool:
     text = " ".join(lines).lower()
     return "password" in text and "log in" in text
+
+
+def is_replay_desync(lines: list[str]) -> bool:
+    """SC2's "Replay Desync!" dialog title, in text read off its title area.
+
+    Matches the title words only (case, spaces, punctuation and line breaks as text
+    recognition gives them); a frozen clock or a "Load" button alone isn't a desync.
+    """
+    letters = re.sub(r"[^a-z]", "", " ".join(lines).lower())
+    return "replaydesync" in letters

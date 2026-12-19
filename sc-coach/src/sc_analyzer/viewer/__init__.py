@@ -2,9 +2,13 @@
 
 from sc_analyzer.viewer.layout import MapBounds, Rect
 from sc_analyzer.viewer.replay_viewer import (
+    CloseResult,
+    MissingPermissionError,
     Moment,
     NeedsLoginError,
     NotRunningError,
+    PlaybackStalledError,
+    ReplayDesyncError,
     ReplayToView,
     ReplayViewer,
     Shot,
@@ -13,14 +17,18 @@ from sc_analyzer.viewer.replay_viewer import (
 )
 
 __all__ = [
+    "CloseResult",
     "MapBounds",
+    "MissingPermissionError",
     "Moment",
     "NeedsLoginError",
     "NotRunningError",
+    "PlaybackStalledError",
     "Rect",
+    "ReplayDesyncError",
     "ReplayToView",
     "ReplayViewer",
     "Shot",
-    "ViewerError",
     "ViewResult",
+    "ViewerError",
 ]
