@@ -389,18 +389,30 @@ class ReplayTools:
             ToolSpec(
                 name="replay_viewer_status",
                 description=(
-                    "Which replay StarCraft II has open (map, players, length) and where its "
-                    "clock is. Doesn't touch SC2: the clock is only read when SC2 is on screen."
+                    "What StarCraft II is doing: whether it runs (and its build), which replay it has open "
+                    "(map, players, length), the screen it shows (`state`: replay, menu, login, desync, "
+                    "loading, no_window, stopped or unknown), its replay clock and the macOS permissions. "
+                    "Doesn't touch SC2: the screen is only read when SC2 is visible. Before opening a "
+                    "different replay with view_replay, call this with that replay's `path`: if it gives a "
+                    "`warning` (SC2 may switch to another version, and leaving it may need another login), "
+                    "tell the user before calling view_replay."
                 ),
-                input_schema=no_args,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": _PATH_PROPERTY | {"description": "Optional: a replay you're about to open, to check what opening it may cost"},
+                    },
+                    "required": [],
+                },
                 fn=self.replay_viewer_status,
             ),
             ToolSpec(
                 name="close_replay",
                 description=(
-                    "Quit the replay StarCraft II has open, back to SC2's menus; SC2 keeps "
-                    "running. Not needed between replays (view_replay switches by itself); use "
-                    "it when the user wants SC2 back."
+                    "Quit the replay StarCraft II has open. Says what SC2 did afterwards (`state`): back at "
+                    "its menus, at login, or exited. It waits up to 90 seconds for a replacement client. "
+                    "If SC2 returns at login, log in there. Restart only if SC2 has exited. Not needed "
+                    "between replays (view_replay switches by itself); use it when the user wants SC2 back."
                 ),
                 input_schema=no_args,
                 fn=self.close_replay,
@@ -462,14 +474,19 @@ class ReplayTools:
                 + _WATCH_FIRST + _COUNTS_TEXT +
                 "The first call on a replay may return status 'fast-forwarding': SC2 plays "
                 "through the game once (about 7 s per game minute); call again with the same "
-                "moments after `ready_in_s`. After that, every moment is quick. Moments with a "
-                "`center` are saved and reused by later calls. Asking for another replay closes "
-                "the one showing (that replay's play-through is lost). StarCraft II must already "
-                "be running, started from Battle.net and logged in; "
-                "if it reports SC2 isn't running, ask the user to start it. SC2 takes over the "
-                "Mac's screen while it works; if it shows its login screen, the user has to log "
-                "in on the Mac. Never quit SC2 or control it any other way (e.g. computer use): "
-                "quitting logs the user out."
+                "moments after `ready_in_s`, and only while it says 'fast-forwarding' (an error "
+                "means it stopped). After that, every moment is quick. Moments with a `center` are "
+                "saved and reused by later calls. Asking for another replay closes the one showing "
+                "(that replay's play-through is lost), so finish one replay before the next: up to "
+                f"{MAX_MOMENTS} moments per call, reusing centers. A replay from an older build "
+                "plays only in that version of SC2: SC2 may swap itself for it (it may ask first), "
+                "and leaving that replay later may close SC2, so the user has to start it and log "
+                "in again. Before opening a different replay, call replay_viewer_status with its "
+                "`path` and tell the user any `warning`. StarCraft II must already be running, "
+                "started from Battle.net and logged in; if it reports SC2 isn't running, ask the "
+                "user to start it. SC2 takes over the Mac's screen while it works; if it shows its "
+                "login screen, the user has to log in on the Mac. Never start or quit SC2 or control "
+                "it any other way (e.g. computer use): quitting logs the user out."
             ),
             input_schema={
                 "type": "object",
@@ -898,14 +915,37 @@ class ReplayTools:
 
     def replay_viewer_status(self, args: JsonDict) -> JsonDict:
         assert isinstance(self._viewer, ReplayViewer)
-        return self._status_json(self._viewer.status(), args)
+        target, target_build = None, None
+        if args.get("path"):
+            try:
+                target = Path(str(args["path"])).expanduser().resolve()
+                if target.is_file():
+                    target_build = read_replay_info(target).base_build
+            except Exception:  # a bad path or malformed replay must not hide the current client's status
+                pass
+        return self._status_json(self._viewer.status(target, target_build), args)
 
     def close_replay(self, args: JsonDict) -> JsonDict:
         assert isinstance(self._viewer, ReplayViewer)
-        closed = self._viewer.close()
+        result = self._viewer.close()
+        messages = {
+            "menu": "Quit the replay; StarCraft II is back at its menus.",
+            "login": "Quit the replay; StarCraft II is now at its login screen (the user has to log in again).",
+            "stopped": (
+                "Quit the replay, and StarCraft II exited. "
+                "The user starts it again from Battle.net."
+            ),
+            "starting": "Quit the replay; StarCraft II is running but its window isn't on screen yet.",
+        }
+        if result.closed is None:
+            message = "No replay was open." if result.running is not False else "StarCraft II isn't running."
+        else:
+            message = messages.get(result.state, "Quit the replay; couldn't tell what StarCraft II shows now.")
         return {
-            "closed": self._replay_json(closed, args) if closed else None,
-            "message": "Quit the replay; StarCraft II is back at its menus." if closed else "No replay was open.",
+            "closed": self._replay_json(result.closed, args) if result.closed else None,
+            "sc2_running": result.running,
+            "state": result.state,
+            "message": message,
         }
 
     def _status_json(self, status: ViewerStatus, args: JsonDict) -> JsonDict:
@@ -919,12 +959,26 @@ class ReplayTools:
                 clock["loading"] = True
             if p.complete:
                 clock["replay_complete"] = True
-        return {
+        out: JsonDict = {
             "sc2_running": status.running,
             "replay": self._replay_json(status.replay, args) if status.replay else None,
             "on_screen": status.on_screen,
             "clock": clock,
+            "state": status.state,
+            "client_build": status.client_build,
+            "permissions": dict(status.permissions),
         }
+        if status.state == "desync":
+            out["message"] = (
+                "StarCraft II shows \"Replay Desync!\": playback stopped. Viewing another replay, or "
+                "close_replay, quits it."
+            )
+        if status.detail:
+            out["detail"] = status.detail
+        if status.target is not None:
+            out["target"] = {"path": str(status.target), "build": status.target_build}
+            out["warning"] = status.warning
+        return out
 
     def _replay_json(self, path: Path, args: JsonDict) -> JsonDict:
         try:
