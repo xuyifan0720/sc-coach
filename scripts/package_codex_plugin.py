@@ -37,7 +37,7 @@ def main() -> None:
             copy2(ROOT / name, plugin / name)
         skill = Path("skills/sc2-coaching/SKILL.md")
         (plugin / skill).parent.mkdir(parents=True)
-        copy2(source / skill, plugin / skill)
+        copy2(ROOT / skill, plugin / skill)
         package = plugin / PACKAGE
         package.mkdir(parents=True)
         for name in MODULES:

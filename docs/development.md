@@ -29,7 +29,8 @@ src/sc_analyzer/
   viewer/      drives StarCraft II on macOS for view_replay (screenshots of moments)
   capture/     process_replay and view_replay on Windows: record, and render, a replay through the SC2 API (engine scripts run in their own Python 3.12 environment)
   recording/   reading those recordings back: every unit's state at any loop
-codex-plugin/  Codex plugin manifest, MCP launcher, and coaching skill
+skills/        the coaching skill, shared by both plugins
+codex-plugin/  Codex plugin manifest and MCP launcher
 scripts/       development commands and the Codex plugin packager
 tests/         unit and packaged-plugin tests
 docs/          design notes and the guides linked from the README

@@ -206,4 +206,4 @@ For questions across games ("my third base timing in PvZ this month"). A SQLite 
 
 ## 5. Knowledge (progressive disclosure)
 
-The Codex package ships its coaching skill under `codex-plugin/skills/`. The shared server instructions cover tool usage for both clients.
+Both plugins ship the coaching skill in `skills/`. Claude Code finds it at the plugin root, and `scripts/package_codex_plugin.py` copies it into the Codex package. The shared server instructions cover tool usage for both clients.
