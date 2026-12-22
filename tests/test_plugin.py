@@ -108,7 +108,7 @@ def plugin_packages(tmp_path_factory):
     stage.mkdir()
     for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
         shutil.copy2(ROOT / name, stage / name)
-    for name in ("src", "codex-plugin", ".claude-plugin", "hooks"):
+    for name in ("src", "codex-plugin", ".claude-plugin", "hooks", "skills"):
         shutil.copytree(ROOT / name, stage / name, ignore=shutil.ignore_patterns("__pycache__"))
     private = stage / "src/sc_analyzer/gui"
     private.mkdir()
@@ -197,6 +197,12 @@ def assert_python_install(startup_mode, env):
         assert managed, "uv should download Python into the isolated install directory"
     else:
         assert not managed, "uv should reuse the existing Python"
+
+
+@pytest.mark.parametrize("client_name", ["Codex", "Claude Code"])
+def test_both_plugins_ship_the_coaching_skill(client_name, plugin_packages):
+    skill = plugin_packages[client_name] / "skills/sc2-coaching/SKILL.md"
+    assert skill.read_bytes() == (ROOT / "skills/sc2-coaching/SKILL.md").read_bytes()
 
 
 @pytest.mark.parametrize("client_name", ["Codex", "Claude Code"])

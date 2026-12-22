@@ -5,7 +5,7 @@ Two tools find builds:
 - `compare_builds` starts from a game: "which of my PvT openings were most like my last game?"
 - `search_builds` starts from a description: "pro PvT games with Blink and Robo".
 
-The code is in `src/sc_analyzer/builds/`. The [build search page](analysis.md#build-search-page) uses the same search.
+The code is in `src/sc_analyzer/builds/`.
 
 ## What counts as a build
 
