@@ -57,6 +57,7 @@ QUIT_REPLAY = "quit replay"  # the game menu's button (a live game's menu has no
 MENU_TABS = {"campaign", "versus", "replays"}  # SC2's main menus are back
 RECLICK_S = 4  # no reaction to the play-through click by then: click again
 PLAY_THROUGH_CLICKS = 3
+QUIT_CLICKS = 3  # SC2 can ignore Quit Replay too (seen live); same RECLICK_S between clicks
 REOPEN_AFTER_S = 25  # SC2 drops a replay opened at the wrong moment; ask again once
 STALL_S = 45  # the same busy clock across calls this long: SC2 has stopped
 STALL_CONFIRM_S = 3
@@ -71,6 +72,9 @@ _GRANT = (
     "Ask the user to allow it for the app running SC2 Coach (e.g. the terminal or Claude) in System "
     "Settings > Privacy & Security, then restart that app if it still reads as denied, and call again."
 )
+
+# For a step the viewer can't do itself. Claude may have computer use where this server doesn't.
+_BY_HAND = "with computer use if you have it (click only that button), else ask the user to"
 
 
 class ViewerError(RuntimeError):
@@ -357,7 +361,7 @@ class ReplayViewer:
                 if not released:
                     raise ViewerError(
                         f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: "
-                        f"{_describe(seen)}). Check StarCraft II on the Mac, then call again."
+                        f"{_describe(seen)}). If its menu still shows Quit Replay, click it {_BY_HAND}. Then call again."
                     )
                 if seen.client is not None and seen.state == "menu":
                     self._at_menu.add(seen.client.pid)
@@ -485,7 +489,8 @@ class ReplayViewer:
         w = frame.window
         self._click(w.x + button.x + button.w / 2, w.y + button.y + button.h / 2, client)
         # The file closes before the menus are back; a replay opened in between is dropped.
-        started = self._screen.now()
+        started = clicked_at = self._screen.now()
+        clicks = 1
         end = self._capped(started + QUIT_TIMEOUT_S)
         released = False
         while True:
@@ -499,7 +504,32 @@ class ReplayViewer:
                 return seen, released
             if self._screen.now() >= end:
                 return seen, released
+            if not released and clicks < QUIT_CLICKS and self._screen.now() - clicked_at >= RECLICK_S:
+                if self._click_quit_again(client, outgoing, seen):
+                    clicks, clicked_at = clicks + 1, self._screen.now()
             self._screen.sleep(POLL_S)
+
+    def _click_quit_again(self, client: Client, outgoing: Path, seen: _Seen) -> bool:
+        """Click Quit Replay once more if SC2 ignored the last click: the same SC2 still has the
+        same replay open and the button still shows in the latest screenshot. Else do nothing."""
+        look = seen.look
+        if look is None or seen.client is None or seen.client.pid != client.pid:
+            return False
+        buttons = [box for text, box in look.boxes if text.strip().lower() == QUIT_REPLAY]
+        if len(buttons) != 1:
+            return False
+        probe = self._screen.client()
+        if probe.kind != "found" or probe.client is None or probe.client.pid != client.pid:
+            return False
+        still = self._screen.open_replay_file(client)
+        if still.kind != "loaded" or still.path is None or not _same_file(still.path, outgoing):
+            return False
+        w = look.frame.window
+        if self._screen.window(client) != w:
+            return False
+        button = buttons[0]
+        self._click(w.x + button.x + button.w / 2, w.y + button.y + button.h / 2, client)
+        return True
 
     def _find_text(self, client: Client, wanted: str) -> tuple[Frame, Rect | None]:
         frame = self._screen.capture(self._scratch("_screen.png"), client)
@@ -527,7 +557,8 @@ class ReplayViewer:
                 self._pending = None
                 raise ViewerError(
                     "StarCraft II is back at its menus without opening the replay. "
-                    "Check for a version prompt before requesting it again."
+                    "If a prompt to load an older version still shows, accept it "
+                    f"{_BY_HAND}. Then call again."
                 )
             if seen.state == "login":  # before accepting a panel or resending
                 self._pending = None
@@ -1010,7 +1041,10 @@ def _after_quit_error(seen: _Seen, released: bool) -> ViewerError:
     if seen.state == "stopped":
         return NotRunningError(_LEFT_STOPPED)
     if not released:
-        return ViewerError(f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: {_describe(seen)})")
+        return ViewerError(
+            f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: {_describe(seen)}). "
+            f"If its menu still shows Quit Replay, click it {_BY_HAND}. Then call again."
+        )
     return ViewerError(
         f"The previous replay closed, but StarCraft II didn't get back to its menus (last seen: {_describe(seen)}). "
         "The next replay wasn't sent. Check StarCraft II on the Mac, then call again."
@@ -1019,7 +1053,7 @@ def _after_quit_error(seen: _Seen, released: bool) -> ViewerError:
 
 def _load_timeout(seen: _Seen, replay: ReplayToView, cross: bool) -> ViewerError:
     """The replay didn't show in time: say what was seen last."""
-    prompt = " If SC2 shows a prompt (e.g. to load an older version), the user should answer it."
+    prompt = f" If SC2 shows a prompt to load an older version, accept it {_BY_HAND}."
     if seen.state == "stopped":
         return NotRunningError(
             "StarCraft II closed after the replay was sent and didn't come back"

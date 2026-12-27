@@ -58,6 +58,7 @@ class FakeSc2:
         self.menu_open = False
         self.drop_opens = 0  # like SC2 right after leaving a replay: the open is lost
         self.ignore_clicks = 0  # like SC2 right after loading a replay: timeline clicks do nothing
+        self.ignore_quit_clicks = 0  # Quit Replay does nothing and its menu or dialog stays open
         self.keys: list[str] = []
         self.inputs: list[tuple] = []  # every key, click and open, in order
         self.shot_lines: list[str] | None = None  # what a moment's screenshot shows instead, e.g. an unreadable clock
@@ -276,6 +277,9 @@ class FakeSc2:
         self._require(client)
         assert self.in_front
         self.inputs.append(("click", x, y))
+        if self.ignore_quit_clicks and (self.desync or self.menu_open) and self._on(QUIT_BUTTON, x, y):
+            self.ignore_quit_clicks -= 1
+            return
         if self.desync:
             if self.desync_quit_button and self._on(DIALOG_QUIT, x, y):
                 self._quit()
