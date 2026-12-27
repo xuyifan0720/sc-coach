@@ -479,12 +479,21 @@ def test_ignored_quit_clicks_are_repeated_when_closing(tmp_path, desync):
     assert (result.closed, result.state) == (OTHER, "menu") and quit_clicks(sc2) == 3
 
 
-def test_quit_clicks_are_limited(tmp_path):
+@pytest.mark.parametrize("act", [lambda v: v.close(), lambda v: v.view(target(), [Moment(60)])])
+def test_quit_clicks_are_limited_and_the_rest_left_to_computer_use(tmp_path, act):
     sc2 = FakeSc2(length=600, showing=OTHER)
     sc2.ignore_quit_clicks = 99
-    with pytest.raises(ViewerError, match="didn't leave the replay"):
-        viewer(sc2, tmp_path).close()
-    assert quit_clicks(sc2) == 3 and sc2.loaded == OTHER
+    with pytest.raises(ViewerError, match="didn't leave the replay.*Quit Replay.*computer use.*else ask the user"):
+        act(viewer(sc2, tmp_path))
+    assert quit_clicks(sc2) == 3 and sc2.loaded == OTHER and opens(sc2) == 0
+
+
+def test_an_unanswered_version_prompt_is_left_to_computer_use(tmp_path):
+    sc2 = FakeSc2(length=600)
+    sc2.open_replay = lambda path, client: sc2.inputs.append(("open", path))  # nothing loads until it's answered
+    with pytest.raises(ViewerError, match="load an older version.*computer use.*else ask the user"):
+        viewer(sc2, tmp_path).view(target(OLD), [Moment(60)])
+    assert opens(sc2) == 1
 
 
 @pytest.mark.parametrize("slow", ["button gone", "file released"])

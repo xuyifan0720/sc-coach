@@ -72,8 +72,12 @@ StarCraft II itself, where it's installed, works differently by platform:
   no exact positions or recordings on the Mac. Positions from `get_unit_positions` are
   estimates, and the minimap and screenshots are the way to see where units were.
   StarCraft II must already be running (the user starts it from Battle.net and logs in);
-  it switches replays by itself. Drive it only through these tools, never by computer
-  use, and never quit it: the user would have to log in again. A replay from an older
+  it switches replays by itself. Drive it through these tools, and never quit it: the
+  user would have to log in again. Only when a tool reports a step it couldn't finish
+  (a prompt to load an older version, or a replay that didn't close) and you have
+  computer use, do that step with it instead of asking the user: look at the screen,
+  click just that button, then call the tool again. Never log in for the user or touch
+  a live game. Ask the user only if you have no computer use. A replay from an older
   build swaps SC2 for that version, and leaving it may close SC2: before opening a
   different replay, call `replay_viewer_status` with its `path` and tell the user any
   `warning`.

@@ -485,8 +485,9 @@ class ReplayTools:
                 "`path` and tell the user any `warning`. StarCraft II must already be running, "
                 "started from Battle.net and logged in; if it reports SC2 isn't running, ask the "
                 "user to start it. SC2 takes over the Mac's screen while it works; if it shows its "
-                "login screen, the user has to log in on the Mac. Never start or quit SC2 or control "
-                "it any other way (e.g. computer use): quitting logs the user out."
+                "login screen, the user has to log in on the Mac. Never start or quit SC2: quitting logs "
+                "the user out. Use computer use on SC2 only for a step this tool reports it couldn't "
+                "finish, such as a prompt to load an older version, then call again."
             ),
             input_schema={
                 "type": "object",

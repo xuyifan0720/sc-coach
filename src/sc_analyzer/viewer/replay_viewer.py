@@ -73,6 +73,9 @@ _GRANT = (
     "Settings > Privacy & Security, then restart that app if it still reads as denied, and call again."
 )
 
+# For a step the viewer can't do itself. Claude may have computer use where this server doesn't.
+_BY_HAND = "with computer use if you have it (click only that button), else ask the user to"
+
 
 class ViewerError(RuntimeError):
     pass
@@ -358,7 +361,7 @@ class ReplayViewer:
                 if not released:
                     raise ViewerError(
                         f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: "
-                        f"{_describe(seen)}). Check StarCraft II on the Mac, then call again."
+                        f"{_describe(seen)}). If its menu still shows Quit Replay, click it {_BY_HAND}. Then call again."
                     )
                 if seen.client is not None and seen.state == "menu":
                     self._at_menu.add(seen.client.pid)
@@ -554,7 +557,8 @@ class ReplayViewer:
                 self._pending = None
                 raise ViewerError(
                     "StarCraft II is back at its menus without opening the replay. "
-                    "Check for a version prompt before requesting it again."
+                    "If a prompt to load an older version still shows, accept it "
+                    f"{_BY_HAND}. Then call again."
                 )
             if seen.state == "login":  # before accepting a panel or resending
                 self._pending = None
@@ -1037,7 +1041,10 @@ def _after_quit_error(seen: _Seen, released: bool) -> ViewerError:
     if seen.state == "stopped":
         return NotRunningError(_LEFT_STOPPED)
     if not released:
-        return ViewerError(f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: {_describe(seen)})")
+        return ViewerError(
+            f"StarCraft II didn't leave the replay within {QUIT_TIMEOUT_S} s (last seen: {_describe(seen)}). "
+            f"If its menu still shows Quit Replay, click it {_BY_HAND}. Then call again."
+        )
     return ViewerError(
         f"The previous replay closed, but StarCraft II didn't get back to its menus (last seen: {_describe(seen)}). "
         "The next replay wasn't sent. Check StarCraft II on the Mac, then call again."
@@ -1046,7 +1053,7 @@ def _after_quit_error(seen: _Seen, released: bool) -> ViewerError:
 
 def _load_timeout(seen: _Seen, replay: ReplayToView, cross: bool) -> ViewerError:
     """The replay didn't show in time: say what was seen last."""
-    prompt = " If SC2 shows a prompt (e.g. to load an older version), the user should answer it."
+    prompt = f" If SC2 shows a prompt to load an older version, accept it {_BY_HAND}."
     if seen.state == "stopped":
         return NotRunningError(
             "StarCraft II closed after the replay was sent and didn't come back"
