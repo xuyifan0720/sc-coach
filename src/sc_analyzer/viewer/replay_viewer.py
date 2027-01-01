@@ -59,6 +59,9 @@ RECLICK_S = 4  # no reaction to the play-through click by then: click again
 PLAY_THROUGH_CLICKS = 3
 QUIT_CLICKS = 3  # SC2 can ignore Quit Replay too (seen live); same RECLICK_S between clicks
 REOPEN_AFTER_S = 25  # SC2 drops a replay opened at the wrong moment; ask again once
+# After its older-version prompt is accepted, SC2 stays at its menus a moment, then is gone until the
+# other version starts. Only this long without change means it isn't switching (real timing not measured).
+HANDOFF_S = 20
 STALL_S = 45  # the same busy clock across calls this long: SC2 has stopped
 STALL_CONFIRM_S = 3
 # "Replay Desync!" dialog title, as fractions of the window (measured at 16:10).
@@ -115,6 +118,10 @@ class PlaybackStalledError(ViewerError):
 
 class MissingPermissionError(ViewerError):
     pass
+
+
+class _StillAtMenusError(ViewerError):
+    """A replay sent by an earlier call hasn't opened, and SC2 isn't switching versions either."""
 
 
 _LEFT_FOR_LOGIN = (
@@ -225,6 +232,15 @@ class ReplayToView:
 
 
 @dataclass(frozen=True)
+class _Pending:
+    """A replay sent to SC2 that hasn't been seen open yet."""
+
+    path: Path
+    client: Client  # the SC2 it was sent to
+    reported: bool = False  # a call already said SC2 stayed at its menus; the next may send it again
+
+
+@dataclass(frozen=True)
 class _Look:
     """One screenshot of SC2, read: what it shows."""
 
@@ -267,8 +283,9 @@ class ReplayViewer:
         self._scanned: tuple[int, str] | None = None  # (SC2 process, replay_id) played through to the end
         self._deadline: float | None = None  # the shared budget of the current call's transition
         self._current_pid: int | None = None  # updated when another client accepts the replay
-        self._pending: tuple[Path, Client] | None = None  # an open may outlive the call that sent it
-        self._switched: set[int] = set()  # SC2 processes seen taking over a replay we sent (another version)
+        self._pending: _Pending | None = None  # an open may outlive the call that sent it
+        # SC2 processes seen taking over a replay we sent (another version), and the build they took it from
+        self._switched: dict[int, int | None] = {}
         self._at_menu: set[int] = set()  # SC2 processes seen at the main menus (started normally)
         self._stall: tuple[tuple, float] | None = None  # (busy clock seen, since when), across calls
 
@@ -377,16 +394,24 @@ class ReplayViewer:
     def _ready(self, replay: ReplayToView) -> ViewResult | Client:
         """The SC2 showing this replay, played through; else progress."""
         self._deadline = self._screen.now() + OPEN_TIMEOUT_S
+        pending = self._pending
+        if pending is not None and _same_file(pending.path, replay.path):
+            # A previous call timed out during a handoff. Observe without sending again, also while
+            # no SC2 runs: it may be between versions.
+            self._require_permissions()
+            try:
+                client, state = self._await_load(replay, pending.client, sent=False)
+                return self._resume(client, state, replay)
+            except _StillAtMenusError:
+                if not pending.reported:
+                    self._pending = replace(pending, reported=True)
+                    raise
+                self._pending = None  # the caller was told, and it still hasn't opened: send it again
         probe = self._screen.client()
         if probe.kind == "absent":
             self._pending = None
             # Starting SC2 here would stop at its login screen; the user starts it from Battle.net.
             raise NotRunningError()
-        if self._pending is not None and _same_file(self._pending[0], replay.path):
-            # A previous call timed out during a handoff. Observe without sending again.
-            self._require_permissions()
-            client, state = self._await_load(replay, self._pending[1], sent=False)
-            return self._resume(client, state, replay)
         client = self._known(probe)
         self._current_pid = client.pid
         self._require_permissions()
@@ -452,7 +477,7 @@ class ReplayViewer:
         if self._left() < REOPEN_AFTER_S:
             raise ViewerError("Too little time remains to send the replay safely. Check its status and call again.")
         self._screen.open_replay(replay.path, client)
-        self._pending = (replay.path, client)
+        self._pending = _Pending(replay.path, client)
 
     def _check_handler(self, replay: ReplayToView) -> None:
         other = self._screen.other_replay_handler(replay.path)
@@ -541,24 +566,37 @@ class ReplayViewer:
     def _await_load(self, replay: ReplayToView, sent_to: Client, sent: bool) -> tuple[Client, PanelState]:
         """Wait until SC2 shows this replay with a usable panel. After an open is sent SC2 may
         drop it, or hand it to another version of itself: no process, then a new one, then its
-        window, then the file. Returns that SC2 and its panel."""
+        window, then the file. Returns that SC2 and its panel.
+
+        `sent=False`: an earlier call sent it. SC2 being at its menus or gone for a moment may be
+        that switch starting, so neither is taken as the outcome before HANDOFF_S."""
         start = self._screen.now()
         cross = _builds_differ(sent_to, replay)
+        may_switch = sent_to.build is None or replay.base_build is None or cross
+        patience = HANDOFF_S if may_switch else 0
         may_resend = sent and not cross
         changed = False  # a gap or another process: never resend then
         last = _Seen("unknown")
+        steady_since = start  # when SC2 was first seen in `last`'s state, without a change since
         while self._screen.now() < self._capped(start + OPEN_TIMEOUT_S):
-            seen = last = self._see()
+            seen = self._see()
+            if (seen.state, seen.client) != (last.state, last.client):
+                steady_since = self._screen.now()
+            last = seen
+            settled = self._screen.now() - steady_since >= patience
             c = seen.client
             if c is None or c.pid != sent_to.pid or seen.state == "no_window":
                 changed = True
-            if not sent and self._pending is not None and seen.state == "menu" and c == sent_to:
-                # A declined prompt can return to the original menu. Do not silently reopen it.
+            if not sent and settled and seen.state == "stopped":
                 self._pending = None
-                raise ViewerError(
-                    "StarCraft II is back at its menus without opening the replay. "
-                    "If a prompt to load an older version still shows, accept it "
-                    f"{_BY_HAND}. Then call again."
+                raise NotRunningError()
+            # At the menus of the SC2 it was sent to, or of one restarted since (the version the replay
+            # needs may pass through its menus on the way to loading it).
+            if not sent and settled and seen.state == "menu" and c is not None and (c == sent_to or _builds_differ(c, replay)):
+                raise _StillAtMenusError(
+                    "StarCraft II is still at its menus without opening the replay. "
+                    "If a prompt to load an older version shows, accept it "
+                    f"{_BY_HAND}. Then call again: if the replay still doesn't open, it's sent again."
                 )
             if seen.state == "login":  # before accepting a panel or resending
                 self._pending = None
@@ -574,7 +612,7 @@ class ReplayViewer:
                 state = seen.look.panel if seen.look is not None else None  # no look: the window went away
                 if not _builds_differ(c, replay) and state is not None and (state.busy or _same_game(state, replay)):
                     if c.pid != sent_to.pid and cross and c.build == replay.base_build:
-                        self._switched.add(c.pid)
+                        self._switched[c.pid] = sent_to.build
                     self._current_pid = c.pid
                     self._focus(c, transition=changed)
                     return c, state
@@ -585,10 +623,16 @@ class ReplayViewer:
                 self._send(replay, c)
                 may_resend = False
             self._screen.sleep(WAIT_POLL_S)
+        settled = self._screen.now() - steady_since >= patience
+        if last.state == "stopped" and not settled:  # still pending
+            raise ViewerError(
+                "No StarCraft II is running right now, but it may be switching to the version this replay "
+                "needs. Call again in a few seconds."
+            )
         # Allow a fresh attempt after a passive retry spent its budget ending at a menu.
         # Keep waiting across calls for a window, prompt, or a replacement still loading.
         if (last.state == "stopped" or (last.file is not None and last.file.kind == "loaded")
-                or (last.state == "menu" and (not sent or (last.client == sent_to and not cross)))):
+                or (last.state == "menu" and ((not sent and settled) or (last.client == sent_to and not may_switch)))):
             self._pending = None
         raise _load_timeout(last, replay, cross)
 
@@ -868,7 +912,24 @@ class ReplayViewer:
         group = " Group the moments you need from each replay into as few calls as possible."
         if loaded is not None and _same_file(loaded, target):
             return None
-        if c is not None and c.build is not None and target_build is not None and c.build != target_build:
+        differ = c is not None and c.build is not None and target_build is not None and c.build != target_build
+        if c is not None and loaded is not None:  # the replay showing is quit first
+            switched = c.pid in self._switched
+            # An SC2 older than a replay the user has isn't their current one.
+            older = differ and c.build < target_build and c.pid not in self._at_menu
+            if switched or older:
+                home = self._switched.get(c.pid)  # the build that comes back, when seen
+                # It plays in the version running now, or in another one than comes back.
+                again = target_build is not None and (not differ or (home is not None and home != target_build))
+                return (
+                    f"The StarCraft II running{f' (build {c.build})' if c.build is not None else ''} "
+                    f"{'was' if switched else 'seems to have been'} swapped in for the older replay it shows. "
+                    "If new screenshots are needed, leaving that replay may close SC2 and need another login "
+                    "before this one can be opened."
+                    + (f" This replay is from build {target_build}, so SC2 may then switch versions for it (it may "
+                       "ask first), and leaving it later may need a login too." if again else "") + group
+                )
+        if differ:
             return (
                 f"This replay is from build {target_build}; the StarCraft II running is build {c.build}. If new "
                 "screenshots are needed, SC2 may switch to that version (it may ask first), and leaving that "
@@ -876,11 +937,6 @@ class ReplayViewer:
             )
         if c is None or loaded is None:
             return None
-        if c.pid in self._switched:
-            return (
-                "The StarCraft II running was swapped in for an older replay. If new screenshots are needed, "
-                "leaving the replay it shows may close SC2 and need another login." + group
-            )
         if c.pid not in self._at_menu:
             return (
                 "If new screenshots are needed, the replay showing is quit first. If this StarCraft II is an "
