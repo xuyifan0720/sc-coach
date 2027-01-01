@@ -14,7 +14,7 @@ from sc_analyzer.viewer import (
     ReplayDesyncError, ReplayToView, ReplayViewer, ViewerError,
 )
 from sc_analyzer.viewer.client import ClientProbe, FileProbe, WindowLostError
-from sc_analyzer.viewer.replay_viewer import OPEN_TIMEOUT_S, sidecar
+from sc_analyzer.viewer.replay_viewer import HANDOFF_S, OPEN_TIMEOUT_S, sidecar
 from tests.fake_sc2 import FakeSc2
 
 BOUNDS = MapBounds(20, 26, 158, 164)
@@ -536,6 +536,22 @@ def test_status_warns_when_leaving_a_swapped_in_version(tmp_path):
     assert status.client_build == OLD and "swapped in" in status.warning
 
 
+def test_status_warns_about_the_replay_being_left_when_going_back_to_a_current_one(tmp_path):
+    sc2 = FakeSc2(length=600)
+    sc2.replay_builds[OTHER] = OLD
+    v = viewer(sc2, tmp_path)
+    v.view(ReplayToView(OTHER, "cd" * 32, 600, "maphash", OLD), [Moment(60)])
+    current = v.status(GAME, NEW).warning
+    assert "before this one can be opened" in current and "switch versions" not in current
+    third = v.status(GAME, 98000).warning  # neither the version running nor the one that comes back
+    assert "before this one can be opened" in third and "build 98000" in third
+
+
+def test_status_recognizes_an_older_client_it_didnt_see_start(tmp_path):
+    warning = viewer(old_client_showing(), tmp_path).status(GAME, NEW).warning  # e.g. after a server restart
+    assert "seems to have been swapped in" in warning and "before this one can be opened" in warning
+
+
 def test_status_gives_no_warning_for_the_replay_showing(tmp_path):
     sc2 = FakeSc2(length=600, showing=GAME)
     assert viewer(sc2, tmp_path).status(GAME, NEW).warning is None
@@ -644,18 +660,75 @@ def test_stall_confirmation_can_observe_a_finished_seek(tmp_path):
     assert v.view(target(), [Moment(60)]).status == "ready"
 
 
-@pytest.mark.parametrize("stopped", [True, False])
-def test_pending_retry_after_exit_or_declined_prompt_stops_promptly(tmp_path, stopped):
-    sc2 = FakeSc2(length=600)
-    sc2.drop_opens = 1
+def prompted(sc2: FakeSc2, tmp_path: Path) -> ReplayViewer:
+    """A call that sent an older replay and ran out of time on SC2's prompt, over its menus."""
+    sc2.replay_builds[GAME] = OLD
+    send = sc2.open_replay
+    sc2.open_replay = lambda path, client: sc2.inputs.append(("open", path))  # only the prompt shows
     v = viewer(sc2, tmp_path)
     with pytest.raises(ViewerError, match="prompt"):
         v.view(target(OLD), [Moment(60)])
-    before = sc2.t
-    sc2.is_running = not stopped
-    with pytest.raises(NotRunningError if stopped else ViewerError, match="isn't running" if stopped else "back at its menus"):
+    sc2.open_replay = send
+    return v
+
+
+@pytest.mark.parametrize("lingers", [0, 5, 15])
+@pytest.mark.parametrize("gap", [3, 15])
+def test_a_retry_right_after_accepting_the_prompt_waits_for_the_switch(tmp_path, lingers, gap):
+    sc2 = FakeSc2(length=600)
+    v = prompted(sc2, tmp_path)
+    sc2.handoff = (gap, 4.0, 5.0)
+    if lingers:
+        sc2.at(sc2.t + lingers, lambda: sc2._hand_off(GAME, OLD))  # at its menus meanwhile
+    else:
+        sc2._hand_off(GAME, OLD)  # no SC2 from the start
+    assert v.view(target(OLD), [Moment(60)]).status == "fast-forwarding"
+    assert (sc2.build, sc2.loaded) == (OLD, GAME) and opens(sc2) == 1
+
+
+def test_a_prompt_accepted_after_the_retry_reported_it_is_not_sent_again(tmp_path):
+    sc2 = FakeSc2(length=600)
+    v = prompted(sc2, tmp_path)
+    with pytest.raises(ViewerError, match="still at its menus"):
         v.view(target(OLD), [Moment(60)])
-    assert sc2.t == before and opens(sc2) == 1
+    sc2._hand_off(GAME, OLD)
+    assert v.view(target(OLD), [Moment(60)]).status == "fast-forwarding" and opens(sc2) == 1
+
+
+def test_a_prompt_accepted_at_the_end_of_the_call_is_still_a_switch(tmp_path):
+    sc2 = FakeSc2(length=600)
+    sc2.replay_builds[GAME] = OLD
+    send = sc2.open_replay
+    sc2.open_replay = lambda path, client: sc2.at(sc2.t + 85, lambda: send(path, client))
+    sc2.handoff = (10.0, 4.0, 5.0)
+    v = viewer(sc2, tmp_path)
+    with pytest.raises(ViewerError, match="may be switching") as e:
+        v.view(target(OLD), [Moment(60)])
+    assert not isinstance(e.value, NotRunningError)
+    assert v.view(target(OLD), [Moment(60)]).status == "fast-forwarding" and opens(sc2) == 1
+
+
+def test_a_retry_after_sc2_exited_says_so(tmp_path):
+    sc2 = FakeSc2(length=600)
+    v = prompted(sc2, tmp_path)
+    before = sc2.t
+    sc2.is_running = False
+    with pytest.raises(NotRunningError, match="isn't running"):
+        v.view(target(OLD), [Moment(60)])
+    assert sc2.t - before <= HANDOFF_S + 1 and opens(sc2) == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_declined_prompt_is_reported_then_sent_again(tmp_path, restarted):
+    sc2 = FakeSc2(length=600)
+    v = prompted(sc2, tmp_path)
+    before = sc2.t
+    with pytest.raises(ViewerError, match="still at its menus.*computer use"):
+        v.view(target(OLD), [Moment(60)])
+    assert sc2.t - before <= HANDOFF_S + 1 and opens(sc2) == 1
+    if restarted:
+        sc2.pid = 205
+    assert v.view(target(OLD), [Moment(60)]).status == "fast-forwarding" and opens(sc2) == 2
 
 
 def test_restart_at_login_does_not_mark_the_current_build_as_swapped(tmp_path):

@@ -215,8 +215,22 @@ def test_status_with_an_unreadable_target_keeps_the_rest(mac, tmp_path, monkeypa
     path.touch()
     monkeypatch.setattr("sc_analyzer.tools.replay_tools.read_replay_info", broken)
     status = tools.replay_viewer_status({"path": str(path)})
+    error = status["target"].pop("error")
+    assert "can't be read" in error and "m_version" in error
     assert status["target"] == {"path": str(path.resolve()), "build": None}
     assert status["sc2_running"] is True and status["state"] == "menu" and status["warning"] is None
+
+
+def test_status_with_a_missing_target_says_so(mac, tmp_path):
+    _, tools = mac
+    status = tools.replay_viewer_status({"path": str(tmp_path / "gone.SC2Replay")})
+    assert "no file" in status["target"]["error"] and status["state"] == "menu"
+
+
+def test_close_replay_leaves_login_and_restart_to_the_user(mac):
+    _, tools = mac
+    text = {s.name: s for s in tools.specs()}["close_replay"].description
+    assert "ask the user to log in" in text and "Never log in, start or restart SC2 yourself" in text
 
 
 def test_close_replay_reports_what_sc2_did(mac):

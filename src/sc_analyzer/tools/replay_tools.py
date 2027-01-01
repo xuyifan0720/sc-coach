@@ -395,7 +395,8 @@ class ReplayTools:
                     "Doesn't touch SC2: the screen is only read when SC2 is visible. Before opening a "
                     "different replay with view_replay, call this with that replay's `path`: if it gives a "
                     "`warning` (SC2 may switch to another version, and leaving it may need another login), "
-                    "tell the user before calling view_replay."
+                    "tell the user before calling view_replay. A `target.error` means that replay can't be "
+                    "read: fix the path or file first."
                 ),
                 input_schema={
                     "type": "object",
@@ -411,7 +412,8 @@ class ReplayTools:
                 description=(
                     "Quit the replay StarCraft II has open. Says what SC2 did afterwards (`state`): back at "
                     "its menus, at login, or exited. It waits up to 90 seconds for a replacement client. "
-                    "If SC2 returns at login, log in there. Restart only if SC2 has exited. Not needed "
+                    "If SC2 ends at its login screen, ask the user to log in; if it exited, ask the user to "
+                    "start it from Battle.net. Never log in, start or restart SC2 yourself. Not needed "
                     "between replays (view_replay switches by itself); use it when the user wants SC2 back."
                 ),
                 input_schema=no_args,
@@ -916,15 +918,21 @@ class ReplayTools:
 
     def replay_viewer_status(self, args: JsonDict) -> JsonDict:
         assert isinstance(self._viewer, ReplayViewer)
-        target, target_build = None, None
+        target, target_build, error = None, None, None
         if args.get("path"):
+            target = Path(str(args["path"]))
             try:
-                target = Path(str(args["path"])).expanduser().resolve()
+                target = target.expanduser().resolve()
                 if target.is_file():
                     target_build = read_replay_info(target).base_build
-            except Exception:  # a bad path or malformed replay must not hide the current client's status
-                pass
-        return self._status_json(self._viewer.status(target, target_build), args)
+                else:
+                    error = "There's no file at this path"
+            except Exception as e:  # a bad path or malformed replay must not hide the current client's status
+                error = f"This replay can't be read ({type(e).__name__}: {e})"
+        out = self._status_json(self._viewer.status(target, target_build), args)
+        if error is not None:
+            out["target"]["error"] = f"{error}, so what opening it may cost wasn't checked. Check the path and file."
+        return out
 
     def close_replay(self, args: JsonDict) -> JsonDict:
         assert isinstance(self._viewer, ReplayViewer)
